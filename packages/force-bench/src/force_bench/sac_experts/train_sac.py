@@ -8,14 +8,13 @@ import os
 from pathlib import Path
 import tempfile
 
+import numpy as np
 
-from force_bench.sac_experts.scene import TASKS, build_task, set_reference
+from force_bench.sac_experts.scene import TASKS, build_batched_task, build_task, set_reference
 
 
 class ReplayBuffer:
     def __init__(self, capacity, obs_dim, action_dim, rng):
-        import numpy as np
-
         self.arrays = (
             np.empty((capacity, obs_dim), dtype=np.float32),
             np.empty((capacity, action_dim), dtype=np.float32),
@@ -27,11 +26,13 @@ class ReplayBuffer:
         self.rng = rng
         self.count = 0
 
-    def add(self, *transition):
-        index = self.count % self.capacity
-        for array, value in zip(self.arrays, transition):
-            array[index] = value
-        self.count += 1
+    def add(self, *transitions):
+        """Append one transition per world."""
+        count = len(transitions[0])
+        indices = np.arange(self.count, self.count + count) % self.capacity
+        for array, values in zip(self.arrays, transitions):
+            array[indices] = values
+        self.count += count
 
     def sample(self, batch_size):
         indices = self.rng.integers(min(self.count, self.capacity), size=batch_size)
@@ -83,8 +84,8 @@ def _log_episode(run, env, policy, args, *, step, episodes, successes, episode_r
         run.log(metrics, step=step)
 
 
-def train(env, args, device, *, wandb_run=None, reference=None):
-    import numpy as np
+def train(env, args, device, *, wandb_run=None, eval_env=None, reference=None):
+    """Train on a BatchedTask.  Steps count transitions over all worlds; wandb videos need an eval_env."""
     import torch
 
     from force_bench.data.collection import action_metadata, physics_metadata
@@ -93,7 +94,8 @@ def train(env, args, device, *, wandb_run=None, reference=None):
     rng = np.random.default_rng(args.seed)
     torch.manual_seed(args.seed)
     obs = env.reset()
-    policy = PrivilegedSAC(obs.size, env.action_dim, noise_level=args.noise_level, lr=args.lr, device=device)
+    worlds, obs_dim = obs.shape
+    policy = PrivilegedSAC(obs_dim, env.action_dim, noise_level=args.noise_level, lr=args.lr, device=device)
     scene = {"actions": action_metadata(env.rig), "physics": physics_metadata(env.rig)}
     reference_checkpoint = {}
     if reference is not None:
@@ -103,44 +105,52 @@ def train(env, args, device, *, wandb_run=None, reference=None):
             policy.actor[-1].bias[:env.action_dim].zero_()
             policy.actor[-1].bias[env.action_dim:].fill_(-2.0)
         reference_checkpoint = {"reference": reference, "reference_actions": torch.from_numpy(env.reference)}
-    replay = ReplayBuffer(args.replay_size, obs.size, env.action_dim, rng)
-    episode_return = 0.0
-    episode_length = 0
-    episodes = successes = 0
+    replay = ReplayBuffer(args.replay_size, obs_dim, env.action_dim, rng)
+    returns = np.zeros(worlds)
+    lengths = np.zeros(worlds, dtype=int)
+    step = episodes = successes = 0
+    updates_due = 0.0
     args.output.mkdir(parents=True, exist_ok=True)
 
-    for step in range(1, args.steps + 1):
-        if step <= args.warmup_steps:
-            action = rng.uniform(-1.0, 1.0, env.action_dim).astype(np.float32)
+    while step < args.steps:
+        if step < args.warmup_steps:
+            actions = rng.uniform(-1.0, 1.0, (worlds, env.action_dim)).astype(np.float32)
         else:
-            action = policy.act(obs)
-        next_obs, reward, terminated, truncated, info = env.step(action)
-        replay.add(obs, action, reward, next_obs, terminated)
+            actions = policy.act(obs)
+        next_obs, rewards, terminated, truncated, infos = env.step(actions)
+        replay.add(obs, actions, rewards, next_obs, terminated)
         obs = next_obs
-        episode_return += reward
-        episode_length += 1
+        returns += rewards
+        lengths += 1
+        previous, step = step, step + worlds
 
         if step >= max(args.warmup_steps, args.batch_size):
-            for _ in range(args.utd_ratio):
+            updates_due += args.utd_ratio * worlds
+            while updates_due >= 1.0:
                 policy.update(*replay.sample(args.batch_size))
+                updates_due -= 1.0
 
-        done = terminated or truncated
-        if done:
+        done = np.flatnonzero(terminated | truncated)
+        finished = []
+        for world in done:
             episodes += 1
-            successes += int(info["success"])
-            print(f"step {step} | episode {episodes} | return {episode_return:.3f} | "
+            successes += int(infos[world]["success"])
+            finished.append(dict(step=previous + int(world) + 1, episodes=episodes, successes=successes,
+                                 episode_return=float(returns[world]), episode_length=int(lengths[world]),
+                                 success=infos[world]["success"]))
+            print(f"step {finished[-1]['step']} | episode {episodes} | return {returns[world]:.3f} | "
                   f"successes {successes}/{episodes}", flush=True)
-        if step % args.save_every == 0 or step == args.steps:
+        if step // args.save_every > previous // args.save_every or step >= args.steps:
             _save(policy, args.output, args, step, episodes, successes, scene, reference_checkpoint)
 
-        if done:
+        if len(done):
             if wandb_run is not None:
-                _log_episode(wandb_run, env, policy, args, step=step, episodes=episodes, successes=successes,
-                             episode_return=episode_return, episode_length=episode_length, success=info["success"])
-            episode_return = 0.0
-            episode_length = 0
+                for episode in finished:
+                    _log_episode(wandb_run, eval_env, policy, args, **episode)
+            returns[done] = 0.0
+            lengths[done] = 0
             if step < args.steps:
-                obs = env.reset()
+                obs[done] = env.reset(done)
 
     return policy
 
@@ -151,8 +161,10 @@ def main(argv=None):
     parser.add_argument("--noise-level", "--noise_level", type=float, default=0.1)
     parser.add_argument("--reference-demo", type=Path, help="successful compatible FR3 episode for residual SAC")
     parser.add_argument("--output", type=Path, help="directory for policy.pt")
-    parser.add_argument("--utd-ratio", "--utd_ratio", type=int, default=1,
-                        help="gradient updates per simulator frame after warmup")
+    parser.add_argument("--utd-ratio", "--utd_ratio", type=float, default=1.0,
+                        help="gradient updates per transition after warmup (may be below 1 with many worlds)")
+    parser.add_argument("--worlds", type=int, default=1,
+                        help="copies of the scene to simulate together; --steps counts transitions over all of them")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--batch-size", "--batch_size", type=int, default=256)
     parser.add_argument("--steps", type=int, default=1_000_000)
@@ -172,7 +184,9 @@ def main(argv=None):
         parser.error("--noise-level must be in [0, 1]")
     if args.lr <= 0.0 or not math.isfinite(args.lr):
         parser.error("--lr must be finite and positive")
-    for option in ("steps", "batch_size", "utd_ratio", "replay_size", "save_every"):
+    if args.utd_ratio <= 0.0 or not math.isfinite(args.utd_ratio):
+        parser.error("--utd-ratio must be finite and positive")
+    for option in ("steps", "batch_size", "replay_size", "save_every", "worlds"):
         if getattr(args, option) < 1:
             parser.error(f"--{option.replace('_', '-')} must be positive")
     if args.warmup_steps < 0 or args.seed < 0:
@@ -211,15 +225,19 @@ def main(argv=None):
         parser.exit(1, "SAC task simulation requires an NVIDIA CUDA device to build collision SDFs.\n")
     newton.use_coord_layout_targets = True
     with wp.ScopedDevice(sim_device):
-        env = build_task(args.task)
+        env = build_batched_task(args.task, args.worlds)
         reference = set_reference(env, args.task, args.reference_demo) if args.reference_demo is not None else None
         if args.wandb:
             args.output.mkdir(parents=True, exist_ok=True)
+            # Batched worlds overlap in space, so videos come from a scene of their own.
+            eval_env = build_task(args.task) if args.video_every else env
+            if reference is not None and eval_env is not env:
+                set_reference(eval_env, args.task, args.reference_demo)
             config = {**vars(args), "output": str(args.output), "fps": env.rig.fps}
             config["reference_demo"] = reference
             with wandb.init(project=args.wandb_project, entity=args.wandb_entity, dir=str(args.output),
                             name=f"{args.task}-seed{args.seed}", config=config) as run:
-                train(env, args, device, wandb_run=run, reference=reference)
+                train(env, args, device, wandb_run=run, eval_env=eval_env, reference=reference)
         else:
             train(env, args, device, reference=reference)
     print(f"Saved SAC policy to {args.output / 'policy.pt'}", flush=True)

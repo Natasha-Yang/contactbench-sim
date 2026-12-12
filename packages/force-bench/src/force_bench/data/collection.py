@@ -59,7 +59,7 @@ def physics_metadata(rig):
     """
     effective = getattr(rig.solver, "_force_bench_effective_options", None)
     gel_config = getattr(rig, "gel_config", None)
-    return {"configuration_version": 1, "solver": type(rig.solver).__name__,
+    return {"configuration_version": 1, "solver": getattr(rig.solver, "mechanism", type(rig.solver).__name__),
             "substeps": int(rig.substeps),
             "solver_options": dict(getattr(rig, "solver_options", {})),
             "effective_solver_options": None if effective is None else dict(effective),

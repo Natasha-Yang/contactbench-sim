@@ -23,20 +23,31 @@ class WrenchHookTask(Task):
         self.tcp_offset = hook.HP.tcp_offset_from_link7(rig)
         self.hook_line = hook.HookPath(hook.PEG_Y).polyline()
         self.probe_frames = round(hook.T_PROBE * rig.fps)
-        goals = (
+        super().__init__(rig, self._read_state, self._goals(rig.fps), hook.T_BUDGET, fr3_drives(rig))
+
+    def _goals(self, fps):
+        return (
             Goal(self._unhook),
             Goal(self._tighten, hook.N_STALL),
-            Goal(self._hold_torque, round(0.25 * rig.fps), on_reached=self._engage_seat),
-            Goal(self._rehang, round(rig.fps), on_reached=self._begin_probe),
+            Goal(self._hold_torque, round(0.25 * fps), on_reached=self._engage_seat),
+            Goal(self._rehang, round(fps), on_reached=self._begin_probe),
             Goal(self._probe_progress),
         )
-        super().__init__(rig, self._read_state, goals, hook.T_BUDGET, fr3_drives(rig))
 
-    def reset(self):
+    def on_world(self, rig):
+        task = super().on_world(rig)
+        if rig.worlds > 1:
+            task.seat = hook.WorldNutSeat(self.seat, rig.batch, rig.world)
+        # the goals and the state reader keep this world's own torque and probe records
+        task.goals = task._goals(rig.fps)
+        task._read_privileged_info = task._read_state
+        return task
+
+    def begin_episode(self):
         self.seat.clear_tracking()
         self.peak_torque = 0.0
         self._begin_probe()
-        return super().reset()
+        return super().begin_episode()
 
     def _read_state(self, rig):
         mechanical = np.array([self.seat.yaw, self.seat.omega, self.seat.tau_b / hook.TAU_TIGHT,
@@ -116,16 +127,16 @@ class WrenchHookTask(Task):
         tested = min(self.probe_peaks) > 0.9 * hook.PROBE_TAU
         return 1.0 if stable and tested and self._rehang(state) >= 1.0 else 0.95
 
-    def step(self, action, *, after_control=None):
+    def command(self, action):
         if self.stage != len(self.goals) - 1 or self.probe_steps >= 2 * self.probe_frames:
             self.seat.set_probe(0)
-            return super().step(action, after_control=after_control)
+            return super().command(action)
         direction = self.probe_steps // self.probe_frames
         if self.probe_steps % self.probe_frames == 0:
             self.probe_yaws[direction].append(self.seat.yaw)
         self.seat.set_probe(1 if direction == 0 else -1)
         self.probe_steps += 1
-        return super().step(action, after_control=after_control)
+        return super().command(action)
 
 
 def build_task():

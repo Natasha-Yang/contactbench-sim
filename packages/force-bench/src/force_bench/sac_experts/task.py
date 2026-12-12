@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 from typing import Callable
 
@@ -80,6 +81,12 @@ class Task:
         self.reference = None
         self._done = True
 
+    def on_world(self, rig):
+        """This task on one world of a batched rig (see worlds.BatchedTask, which owns the physics)."""
+        task = copy(self)
+        task.rig = rig
+        return task
+
     def set_reference(self, actions, *, scale):
         """Use a recorded robot trajectory as the centre of the actor's action range."""
         actions = np.asarray(actions, dtype=np.float32)
@@ -112,6 +119,10 @@ class Task:
             sensor.reset()
         for frames in getattr(rig, "tactile_frames", {}).values():
             frames.clear()
+        return self.begin_episode()
+
+    def begin_episode(self):
+        """Restart the goals from the restored start state and observe it."""
         self.frame = self.stage = self.held = 0
         self._done = False
         self._progress = self._goal_progress()
@@ -154,7 +165,8 @@ class Task:
         self.rig.control.joint_target_q.assign(q)
         self.rig.control.joint_target_qd.assign(qd)
 
-    def step(self, action, *, after_control=None):
+    def command(self, action):
+        """Set this frame's drive targets; returns the action that was applied."""
         if self._done:
             raise RuntimeError("reset the task before stepping a finished episode")
         action = np.asarray(action, dtype=np.float32)
@@ -162,9 +174,17 @@ class Task:
             raise ValueError(f"expected {self.action_dim} finite action values")
         action = np.clip(action, -1.0, 1.0)
         self._apply_action(action)
+        return action
+
+    def step(self, action, *, after_control=None):
+        action = self.command(action)
         if after_control is not None:
             after_control()
         self.rig.step_frame()
+        return self.observe_step(action)
+
+    def observe_step(self, action):
+        """Score the frame that was just simulated."""
         self.frame += 1
         state = self.privileged_info()
         if not np.isfinite(state).all():

@@ -10,6 +10,7 @@ TASKS = ("card_pick", "keychain_hang", "nut_bolt_arm", "plug_insert_arm",
 
 
 def build_task(name):
+    """Build the single-world environment of a task."""
     from force_bench.data.collection import action_metadata
 
     if name not in TASKS:
@@ -24,6 +25,16 @@ def build_task(name):
             or tuple(drive.index for drive in env.position_drives) != tuple(range(9))):
         raise ValueError("SAC experts require seven FR3 arm targets followed by two finger targets")
     return env
+
+
+def build_batched_task(name, worlds):
+    """Build `worlds` copies of a task that step together."""
+    from force_bench.rig import batched_worlds
+
+    from .worlds import BatchedTask
+
+    with batched_worlds(worlds):
+        return BatchedTask(build_task(name))
 
 
 def set_reference(env, name, path):

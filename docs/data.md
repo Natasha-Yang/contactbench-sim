@@ -98,7 +98,7 @@ directly.
 
 ```bash
 force-bench train-sac tighten_nut_with_wrench_from_hook \
-    --reference-demo <successful-episode-directory> --wandb --video-every 10
+    --reference-demo <successful-episode-directory> --worlds 16 --wandb --video-every 10
 force-bench collect-sac \
     --checkpoint outputs/privileged_sac_datasets/tighten_nut_with_wrench_from_hook/policy.pt \
     --episodes 5 --output outputs/datasets/tighten_nut_with_wrench_from_hook_sac

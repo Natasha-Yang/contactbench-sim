@@ -64,6 +64,7 @@ from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 from force_bench.paths import ASSETS_ROOT
 from force_bench.rig import set_finger_effort_limit
 from force_bench.geometry import world_T
+from force_bench.probes import every_world, read_sensor
 
 MM = 1000.0
 KIT_DIR = ASSETS_ROOT / "bodies_kit"
@@ -411,13 +412,13 @@ class PairProbe:
         bodies = list(model.body_label)
         b = bodies.index(sensing_body) if isinstance(sensing_body, str) else int(sensing_body)
         self.sensor = newton.sensors.SensorContact(
-            model, sensing_bodies=[b], counterpart_shapes=shapes, measure_total=False)
+            model, sensing_bodies=every_world([b], model.body_count, model.world_count),
+            counterpart_shapes=every_world(shapes, model.shape_count, model.world_count), measure_total=False)
         self.history: list[dict] = []
 
     def sample(self, contacts, state, t):
-        self.sensor.update(state, contacts)
-        F = self.sensor.force_matrix.numpy()[0].sum(axis=0)
-        Ff = self.sensor.force_matrix_friction.numpy()[0].sum(axis=0)
+        (F,), (Ff,) = read_sensor(self.sensor, state, contacts, "force_matrix", "force_matrix_friction")
+        F, Ff = F.sum(axis=0), Ff.sum(axis=0)
         rec = {"t": t, "force": float(np.linalg.norm(F)),
                "friction": float(np.linalg.norm(Ff)),
                "normal": float(np.linalg.norm(F - Ff)), "vec": F.tolist()}

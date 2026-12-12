@@ -201,7 +201,7 @@ import warp as wp
 
 import newton
 
-from force_bench.probes import ForceProbe
+from force_bench.probes import ForceProbe, read_sensor
 # TB_GELSIGHT=1 -> GelSight fingertips (sets the gel solver defaults at
 # import, so this must precede task_rig).  Case tip extension stays 0 --
 # the pinch rides the ring's overhanging crescent with the lower fingertip
@@ -1228,9 +1228,7 @@ def main(*, for_sac=False):
                 return 0.5 - np.linalg.norm(ring[:3] - above_hook) / approach_distance
             opening = float(state.joint_q.numpy()[7:9].min() / FINGER_OPEN)
             still = 2.0 - np.linalg.norm(state.body_qd.numpy()[ri, :3]) / 0.03
-            rod_probe.sensor.update(state, rig.contacts)
-            board_probe.sensor.update(state, rig.contacts)
-            support = sum(np.linalg.norm(probe.sensor.total_force.numpy()[0])
+            support = sum(np.linalg.norm(read_sensor(probe.sensor, state, rig.contacts, "total_force")[0][0])
                           for probe in (rod_probe, board_probe))
             return min(opening, still, support / (0.8 * W_TOTAL))
 

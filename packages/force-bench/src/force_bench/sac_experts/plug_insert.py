@@ -3,7 +3,7 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from force_bench.probes import ForceProbe
+from force_bench.probes import ForceProbe, read_sensor
 
 from .task import Goal
 
@@ -69,9 +69,9 @@ class PlugInsertion:
     def _grip(self, state):
         loads = []
         for finger in self.fingers:
-            finger.sensor.update(state, self.contacts)
-            normal_load = finger.sensor.total_force.numpy()[0] - finger.sensor.total_force_friction.numpy()[0]
-            loads.append(np.linalg.norm(normal_load))
+            (total,), (friction,) = read_sensor(finger.sensor, state, self.contacts,
+                                                "total_force", "total_force_friction")
+            loads.append(np.linalg.norm(total - friction))
         return float(min(loads)) / self.GRIP_N
 
     @staticmethod

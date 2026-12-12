@@ -173,6 +173,8 @@ class GelSightRig(Rig):
     def __init__(self, name: str, gel_config: GelSightConfig | None = None,
                  **kw) -> None:
         super().__init__(name, **kw)
+        if self.worlds > 1:
+            raise ValueError("GelSight rigs simulate one world; unset TB_GELSIGHT to batch worlds")
         # Sensor requirements belong to this rig, not process-global import
         # side effects that can silently change a later bare-hand task.
         self.solver_options["impratio"] = float(os.environ.get("TB_MJ_IMPRATIO") or "10")

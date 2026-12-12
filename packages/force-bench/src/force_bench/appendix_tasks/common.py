@@ -41,6 +41,7 @@ import numpy as np
 import newton
 
 from force_bench.paths import OUTPUTS_ROOT
+from force_bench.probes import every_world, read_sensor
 from force_bench.rig import Rig
 
 APPENDIX_OUT = OUTPUTS_ROOT / "appendix_tasks"
@@ -144,13 +145,13 @@ class RobotContactProbe:
         shapes += [labels.index(s) for s in static_shapes]
         self.sensor = newton.sensors.SensorContact(
             model, sensing_bodies=robot_body_indices(model),
-            counterpart_shapes=sorted(set(shapes)), measure_total=False)
+            counterpart_shapes=every_world(sorted(set(shapes)), model.shape_count, model.world_count),
+            measure_total=False)
         self.history: list[dict] = []
 
     def sample(self, contacts, state, t):
-        self.sensor.update(state, contacts)
-        fm = self.sensor.force_matrix.numpy()          # (n_robot, n_obj, 3)
-        ff = self.sensor.force_matrix_friction.numpy()
+        fm, ff = read_sensor(self.sensor, state, contacts,       # (n_robot, n_obj, 3)
+                             "force_matrix", "force_matrix_friction")
         f = float(np.linalg.norm(fm, axis=-1).sum())
         fr = float(np.linalg.norm(ff, axis=-1).sum())
         rec = {"t": t, "force": f, "friction": fr, "normal": f - fr,

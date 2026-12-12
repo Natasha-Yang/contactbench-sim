@@ -29,6 +29,19 @@ to drive the robot through seven arm joint targets and two finger targets.
 Task progress rewards use measured milestones such as seating and extracting
 the plug.
 
+`--worlds N` simulates N copies of the scene in one GPU model, each with its own
+actions, contacts and episode restarts. `--steps`, `--warmup-steps` and `--save-every`
+count transitions over all worlds, and `--utd-ratio` is updates per transition:
+
+```bash
+force-bench train-sac plug_insert_arm --worlds 16 --utd-ratio 0.25
+```
+
+With many worlds the learner becomes the slower half, so a ratio below 1 shortens
+training at the cost of fewer updates per sample. Batching needs the bare-finger scenes
+(`TB_GELSIGHT` unset). Checkpoints do not depend on the number of worlds; `collect-sac`
+and W&B videos run a single world.
+
 The trainer saves `policy.pt` under `outputs/privileged_sac_datasets/<task>/` by
 default. Use `force-bench collect-sac --checkpoint PATH --episodes 5` to collect
 successful episodes with the same aligned robot targets and observations used by

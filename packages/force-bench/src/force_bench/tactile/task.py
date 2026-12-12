@@ -159,9 +159,7 @@ def make_pipeline(rig, **kw):
     else:
         kw.setdefault("reduce_contacts", True)
         kw.setdefault("broad_phase", "sap")
-    rig.pipeline = newton.CollisionPipeline(rig.model, **kw)
-    rig.contacts = rig.pipeline.contacts()
-    return rig.pipeline
+    return rig.make_pipeline(**kw)
 
 
 def object_spec(rig, label: str, tm=None, center=None) -> dict:

@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -221,7 +222,8 @@ def mujoco_contact_tuning(model) -> dict:
     if MJ_ARM_ARMATURE > 0 and len(labels) == 9 \
             and all(str(l).startswith("fr3/") for l in labels):
         a = model.joint_armature.numpy()
-        a[:9] = MJ_ARM_ARMATURE
+        # every world of a batched model carries its own arm
+        a.reshape(max(model.world_count, 1), -1)[:, :9] = MJ_ARM_ARMATURE
         model.joint_armature.assign(a)
         changed["joint_armature[0:9]"] = MJ_ARM_ARMATURE
     return changed
@@ -391,9 +393,32 @@ def set_finger_effort_limit(builder, limit_N: float = 20.0, dofs=(7, 8)):
         builder.joint_effort_limit[d] = limit_N
 
 
+# BATCHED WORLDS.  A scene builds its rig inside its own main(), so the world
+# count reaches Rig.__init__ through this context rather than an argument.
+_WORLDS = 1
+
+
+@contextmanager
+def batched_worlds(count: int):
+    """Rigs built inside this context simulate `count` copies of their scene."""
+    global _WORLDS
+    if count < 1:
+        raise ValueError("a rig needs at least one world")
+    previous, _WORLDS = _WORLDS, int(count)
+    try:
+        yield
+    finally:
+        _WORLDS = previous
+
+
 class Rig:
     def __init__(self, name: str, gravity: float = -9.81):
         self.name = name
+        # Copies of the scene in one model.  Scene code stays written for one
+        # world: the builder, labels and body_index describe a single copy,
+        # and copy w owns the w-th equal slice of every state, control and
+        # model array.  Only finalize, make_pipeline and drive_arm see them all.
+        self.worlds = _WORLDS
         self.solver_options: dict = {}
         self.out_dir = OUTPUT_DIR / name
         self.builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
@@ -697,8 +722,9 @@ class Rig:
     def drive_arm(self, tcp_pos, tcp_quat, fingers=0.04):
         q_sol = self.ik.solve(tcp_pos, tcp_quat, iterations=16)
         qt = self.control.joint_target_q.numpy()
-        qt[:7] = q_sol[:7]
-        qt[7:9] = fingers
+        arms = qt.reshape(self.worlds, -1)
+        arms[:, :7] = q_sol[:7]
+        arms[:, 7:9] = fingers
         self.control.joint_target_q.assign(qt)
 
     def filter_pair(self, shape_a, shape_b):
@@ -716,7 +742,12 @@ class Rig:
             # condim is a mujoco CUSTOM attribute, so it does not exist
             # until this has run -- registering it for the torsion knob too
             newton.solvers.SolverMuJoCo.register_custom_attributes(self.builder)
-        self.model = self.builder.finalize()
+        builder = self.builder
+        if self.worlds > 1:
+            builder = newton.ModelBuilder(gravity=self.builder.gravity)
+            newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+            builder.replicate(self.builder, self.worlds)
+        self.model = builder.finalize()
         self.model._force_bench_solver_options = dict(self.solver_options)
         if self.hard_joint_limits:
             self.limit_tuning = mujoco_hard_limits(
@@ -728,20 +759,34 @@ class Rig:
         self.probes = {p: ForceProbe(self.model, sensing_body=p) for p in probes}
         # arm meshes + asset SDFs flood the default contact buffer; small
         # gate features get silently dropped when it saturates
-        self.model.rigid_contact_max = 20000
-        self.pipeline = newton.CollisionPipeline(
-            self.model, rigid_contact_max=20000, reduce_contacts=True,
-            broad_phase="sap")
-        self.contacts = self.pipeline.contacts()
+        self.make_pipeline(rigid_contact_max=20000, reduce_contacts=True,
+                           broad_phase="sap")
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.s0)
         self._recording_camera = dict(cam_pos=cam_pos, cam_target=cam_target,
                                       cam2_pos=cam2_pos, cam2_target=cam2_target)
         self.rec = self.make_recorder(self.out_dir) if record else None
-        self.labels = list(self.model.body_label)
+        self.labels = list(self.model.body_label)[:self.model.body_count // self.worlds]
         return self.model
+
+    def make_pipeline(self, *, rigid_contact_max, max_triangle_pairs=1_000_000, **options):
+        """(Re)build ``pipeline`` and ``contacts``.  Budgets are per world: the
+        worlds share one buffer, and an overflow drops contacts in any of them.
+
+        The shared triangle budget stops at 64M pairs (the scenes use under
+        0.2M per world).  Newton sizes its contact hashtable from it, and above
+        26M slots the table's int32 fill check wraps and warns on every collide.
+        """
+        triangles = max(max_triangle_pairs, min(max_triangle_pairs * self.worlds, 64_000_000))
+        self.pipeline = newton.CollisionPipeline(
+            self.model, rigid_contact_max=rigid_contact_max * self.worlds,
+            max_triangle_pairs=triangles, **options)
+        self.contacts = self.pipeline.contacts()
+        return self.pipeline
 
     def make_recorder(self, output, **options):
         """Create a recorder for the finalized scene's cameras."""
+        if self.worlds > 1:
+            raise RuntimeError("batched worlds overlap in space; record a single-world rig")
         settings = {**self._recording_camera, "fps": self.fps, **options}
         return RolloutRecorder(self.model, output, **settings)
 

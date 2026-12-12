@@ -349,6 +349,110 @@ class NutSeat:
 
 
 # ═════════════════════════════════════════════════════════════════════════
+@wp.struct
+class SeatState:
+    """NutSeat's variables for one world."""
+    started: wp.int32
+    probe_dir: wp.int32
+    tau_b: wp.float64
+    anchor: wp.float64
+    prev: wp.float64
+    yaw: wp.float64
+    omega: wp.float64
+    tau: wp.float64
+    probe_ref: wp.float64
+    tau_probe: wp.float64
+
+
+@wp.kernel(enable_backward=False)
+def _seat_torque(body_q: wp.array[wp.transform], body: int, bodies: int, dof: int, dofs: int,
+                 dt: wp.float64, seats: wp.array[SeatState], joint_f: wp.array[wp.float32]):
+    world = wp.tid()
+    r = wp.transform_get_rotation(body_q[body + world * bodies])
+    x, y, z, w = wp.float64(r[0]), wp.float64(r[1]), wp.float64(r[2]), wp.float64(r[3])
+    one, two, pi = wp.float64(1.0), wp.float64(2.0), wp.float64(wp.static(np.pi))
+    raw = wp.atan2(two * (w * z + x * y), one - two * (y * y + z * z))
+    s = seats[world]
+    if s.started == 0:
+        s.started = 1
+        s.prev = raw
+    d = raw - s.prev + pi
+    d = d - two * pi * wp.floor(d / (two * pi)) - pi
+    s.prev = raw
+    s.yaw += d
+    s.omega = d / dt
+    k = wp.float64(wp.static(STICTION_K))
+    if s.tau_b > wp.float64(0.0):
+        e = s.yaw - s.anchor
+        if wp.abs(k * e) > s.tau_b:
+            s.anchor = s.yaw - wp.sign(e) * s.tau_b / k
+        s.tau = -k * (s.yaw - s.anchor)
+    else:
+        s.tau = wp.float64(0.0)
+    if s.probe_dir != 0:
+        s.probe_ref += wp.float64(s.probe_dir) * wp.float64(wp.static(float(PROBE_RATE))) * dt
+        cap = wp.float64(wp.static(PROBE_TAU))
+        s.tau_probe = wp.clamp(wp.float64(wp.static(PROBE_KP)) * (s.probe_ref - s.yaw)
+                               - wp.float64(wp.static(PROBE_KD)) * s.omega, -cap, cap)
+    else:
+        s.tau_probe = wp.float64(0.0)
+    seats[world] = s
+    joint_f[dof + world * dofs] = wp.float32(s.tau + s.tau_probe)
+
+
+class NutSeatWorlds:
+    """NutSeat for batched worlds: the same law in a kernel, so a frame stays
+    one CUDA graph.  Tightening only (no release)."""
+
+    cuda_graph_safe = True
+    mechanism = "NutSeat"       # what episode and checkpoint metadata name it
+
+    def __init__(self, solver, body, dof, model):
+        self._solver = solver
+        self.body, self.dof = body, dof
+        self.worlds = model.world_count
+        self.bodies, self.dofs = model.body_count // self.worlds, model.joint_dof_count // self.worlds
+        self.seats = wp.zeros(self.worlds, dtype=SeatState, device=model.device)
+
+    def step(self, state_in, state_out, control, contacts, dt):
+        wp.launch(_seat_torque, dim=self.worlds, device=self.seats.device,
+                  inputs=[state_in.body_q, self.body, self.bodies, self.dof, self.dofs,
+                          wp.float64(dt), self.seats, control.joint_f])
+        return self._solver.step(state_in, state_out, control, contacts, dt)
+
+    def __getattr__(self, name):
+        return getattr(self._solver, name)
+
+
+class WorldNutSeat:
+    """One world of NutSeatWorlds, with the controls and readings of NutSeat."""
+
+    def __init__(self, seats, batch, world):
+        self._seats, self._batch, self._world = seats.seats, batch, world
+
+    def _write(self, **values):
+        rows = self._seats.numpy()
+        for name, value in values.items():
+            rows[name][self._world] = value
+        self._seats.assign(rows)
+        self._batch.forget(self._seats)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self._batch.host(self._seats)[name][self._world].item()
+
+    def clear_tracking(self):
+        self._write(**{name: 0 for name in self._seats.dtype.numpy_dtype()["names"]})
+
+    def engage(self, tau_b):
+        self._write(tau_b=float(tau_b), anchor=self.yaw)
+
+    def set_probe(self, direction):
+        if direction != self.probe_dir:
+            self._write(probe_dir=int(direction), probe_ref=self.yaw)
+
+
 class WrenchGeom:
     """Kit-frame measurements of the wrench: the hang plate (hole, balance
     point) and the open-end jaw (measure_jaw on the kit mesh)."""
@@ -1129,15 +1233,18 @@ def build_scene(mode: Mode, *, record: bool):
     # the nut-on-thread and wrench-on-hook mesh pairs overflow the default
     # 1M triangle-pair buffer (measured 1.4M); rebuilt AFTER the sensors so
     # the contacts carry the force attribute they request
-    rig.pipeline = newton.CollisionPipeline(
-        m, rigid_contact_max=20000, max_triangle_pairs=4_000_000,
-        reduce_contacts=True, broad_phase="sap")
-    rig.contacts = rig.pipeline.contacts()
+    rig.make_pipeline(rigid_contact_max=20000, max_triangle_pairs=4_000_000,
+                      reduce_contacts=True, broad_phase="sap")
 
     ni = rig.body_index("nut")
     nj = int(np.flatnonzero(m.joint_child.numpy() == ni)[0])
-    seat = NutSeat(rig.solver, ni, int(m.joint_qd_start.numpy()[nj]) + 5,
-                   1.0 / rig.fps / rig.substeps)
+    dof = int(m.joint_qd_start.numpy()[nj]) + 5
+    if rig.worlds > 1:
+        if not mode.tighten:
+            raise ValueError("batched worlds support the tightening task only")
+        seat = NutSeatWorlds(rig.solver, ni, dof, m)
+    else:
+        seat = NutSeat(rig.solver, ni, dof, 1.0 / rig.fps / rig.substeps)
     if not mode.tighten:
         seat.engage(LOOSE_PRELOAD)
         seat.release_deg = LOOSE_FREE_DEG

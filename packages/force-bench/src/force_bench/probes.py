@@ -8,6 +8,24 @@ import numpy as np
 import newton
 
 
+def read_sensor(sensor, state, contacts, *fields):
+    """Update a SensorContact and return the named arrays.
+
+    The state of one batched world (sac_experts.worlds) returns only that
+    world's rows, from an update shared by all worlds.
+    """
+    if hasattr(state, "read_sensor"):
+        return [state.read_sensor(sensor, field) for field in fields]
+    sensor.update(state, contacts)
+    return [getattr(sensor, field).numpy() for field in fields]
+
+
+def every_world(indices, count, worlds):
+    """World 0 body or shape indices repeated for each copy in a batched model of `count` entries."""
+    stride = count // max(worlds, 1)
+    return [int(index) + world * stride for world in range(max(worlds, 1)) for index in indices]
+
+
 class ForceProbe:
     """Rolling force log for one sensing body or shape."""
 
@@ -27,9 +45,8 @@ class ForceProbe:
         self.history: list[dict] = []
 
     def sample(self, contacts, state, sim_time: float) -> dict:
-        self.sensor.update(state, contacts)
-        total = self.sensor.total_force.numpy()[0]
-        friction = self.sensor.total_force_friction.numpy()[0]
+        (total,), (friction,) = read_sensor(self.sensor, state, contacts,
+                                            "total_force", "total_force_friction")
         rec = {
             "t": sim_time,
             "force": np.linalg.norm(total),
