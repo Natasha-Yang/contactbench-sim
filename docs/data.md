@@ -41,6 +41,53 @@ only slightly. They are reference demonstrations, not a diverse dataset. For var
 constants in its modules ([getting_started.md](getting_started.md#change-a-physical-parameter)); `force-bench collect`
 runs the modules as installed.
 
+### Nut and bolt recovery demonstrations
+
+To collect an FR3 arm recovering from a blocked approach, use the task that picks the nut up from the table:
+
+```bash
+force-bench collect --task thread_nut_onto_screw_from_table --episodes 2 --seed 0 --perturb-mm 5 --output outputs/datasets/nut_arm_recovery
+```
+
+The disturbance pulls the gripper sideways during its first descent to the bolt. The expert checks the nut's
+measured position, stops descending when it detects the offset, lifts the nut clear, and realigns before retrying.
+The task scores the measured offset and recovery alongside the normal thread-engagement and release checks.
+`actions` stores the intact expert commands. `applied_action` stores the joint targets sent after applying the
+external disturbance.
+
+Select one FR3 disturbance per episode with `--perturbation`:
+
+| Mode | What the simulator does | What the expert does |
+|---|---|---|
+| `lateral` | Moves the gripper sideways during the first descent. The default offset is 5 mm. | Retracts, centers the nut over the bolt and retries. |
+| `drop` | Opens the gripper during the carry near the bolt. The seed samples a tabletop approach point beside the fixture and an opening time late in the carry. | Waits for the nut to settle, regrips it at its measured landing pose and carries it back to the bolt. |
+| `yaw` | Relaxes the pinch slightly and applies a bounded torque to the nut during the first lift. The default relative yaw target is 12°. | Holds the nut above the bench and reseats it on its flats using the pinch-force servo. |
+| `tilt` | Tilts the held nut once it has turned and descended along the thread. The default target is 10°. | Pauses forward rotation when the tilted nut loads the bolt, unloads the contact, then reverses along the thread and resumes tightening. QA checks for thread travel before the tilt, loaded contact during it, and a measured climb during backoff. |
+
+For example, add `--perturbation drop` in place of `--perturb-mm 5` in the collection command above.
+`--perturb-deg` sets the yaw or tilt target. Perturbed FR3 episodes also record the applied lateral offset,
+wrist roll, nut torque and any finger-target override in `disturbance_xy_m`, `disturbance_roll_rad`,
+`disturbance_yaw_torque_Nm` and `disturbance_finger_target_m`.
+
+The standalone spindle task also supports seeded axial bumps:
+
+```bash
+force-bench collect --task nut_bolt --episodes 2 --seed 0 --perturb-mm 0.2 --output outputs/datasets/nut_bolt_recovery
+```
+
+`nut_bolt` uses a spindle with axial translation and yaw. It starts with the nut already engaged. Each perturbed
+episode gets a seeded axial bump while the grip settles and another while the nut threads down. `--perturb-mm`
+sets the maximum bump magnitude. The expert compares nut height to its measured rotation to detect slip along
+the thread, then corrects the axial position while holding rotation. The episode verdict requires both recoveries
+and the usual fastening and release checks.
+
+For `nut_bolt`, the two `actions` columns are the expert's clean spindle targets at the end of each frame, in
+metres and radians. `applied_action` gives the targets with the external bump, and `recovery_active` marks when the
+expert is holding rotation for recovery. `thread_phase_error_m` gives the nut's axial deviation from the tracked
+thread phase. The observations include measured spindle coordinates and velocities, the nut's world pose and its
+contact force. The `perturbations` metadata gives the seed-dependent frame ranges and signed peak offsets. Omitting
+`--perturb-mm` collects a nominal episode with the same spindle data format.
+
 ## Collect from a privileged SAC policy
 
 For the wrench-from-hook task, use a successful scripted episode from

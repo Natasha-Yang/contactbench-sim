@@ -3,8 +3,9 @@
 python -m force_bench.data.collect --task plug_in_usb_2 --episodes 2 --output outputs/datasets/usb
 
 ``--task`` takes a ContactBench task with a scripted policy (``force-bench list``; a task marked "scene only" is
-recorded by teleoperation instead, ``force-bench teleop-ui --collect-dir``).  An episode's outcome is the task's own
-verdict, ``appendix_qa.json``: its success criterion plus the physics-integrity checks.
+recorded by teleoperation instead, ``force-bench teleop-ui --collect-dir``) or the standalone ``nut_bolt`` expert.
+An episode's outcome comes from its task's success and physics checks. Use ``--perturb-mm`` for seeded
+misalignment on ``thread_nut_onto_screw_from_table`` or axial spindle bumps on ``nut_bolt``.
 
 Episode ``i`` runs with seed ``--seed + i``.  A ContactBench task that takes ``--seed`` (``variations.SEEDED``) gets
 it too, so each episode starts from its own random start (object poses drawn within the task's ranges);
@@ -23,14 +24,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import uuid
 
 import numpy as np
 
 from .episode import atomic_json, discover_episodes, load_episode
 
+PERTURB_TASKS = ("nut_bolt", "thread_nut_onto_screw_from_table")
+ARM_PERTURBATIONS = ("lateral", "drop", "yaw", "tilt")
+
 
 def _spec(name):
+    if name == "nut_bolt":
+        return SimpleNamespace(dotted="force_bench.tasks.nut_bolt", argv=(), gelsight=False)
     from force_bench.appendix_tasks.registry import BY_NAME as TASKS
     spec = TASKS.get(name)
     if spec is None:
@@ -41,32 +48,34 @@ def _spec(name):
     return spec
 
 
-def task_arguments(spec, seed, random_start=True):
+def task_arguments(spec, seed, random_start=True, *, perturb_mm=0.0, perturbation=None, perturb_deg=None):
     """The task module's arguments for one episode: the row's own, plus ``--seed`` where the task draws its start."""
     from force_bench.appendix_tasks.variations import SEEDED
     seeded = random_start and getattr(spec, "module", None) in SEEDED
-    return [*spec.argv, *(["--seed", str(seed)] if seeded else [])]
+    args = [*spec.argv, *_perturbation_args(perturb_mm, perturbation, perturb_deg)]
+    if seeded or perturb_mm or perturbation is not None:
+        args.extend(("--seed", str(seed)))
+    return args
 
 
-def _worker(task, seed, random_start=True):
+def _worker(task, seed, random_start=True, **perturbation_options):
     spec = _spec(task)
     random.seed(seed)
     np.random.seed(seed)
     # Task imports happen only after the parent has set all simulation knobs.
-    sys.argv = [spec.dotted, *task_arguments(spec, seed, random_start)]
+    sys.argv = [spec.dotted, *task_arguments(spec, seed, random_start, **perturbation_options)]
     runpy.run_module(spec.dotted, run_name="__main__", alter_sys=True)
 
 
-def qa_outcome(artifact_root, *, returncode):
-    """Read only this fresh subprocess's isolated artifact tree, never old PASS."""
-    # the task's verdict: appendix_qa.json (a scene-level rollout_qa.json beside it is not the task's criterion)
-    reports = sorted(Path(artifact_root).rglob("appendix_qa.json"))
+def qa_outcome(artifact_root, *, returncode, report_name="appendix_qa.json"):
+    """Read the selected task verdict from this subprocess's isolated artifact tree."""
+    reports = sorted(Path(artifact_root).rglob(report_name))
     if returncode != 0:
         return {"status": "failed", "success": False, "source": "process_exit",
                 "returncode": returncode, "reason": "task subprocess did not finish successfully"}
     if len(reports) != 1:
         return {"status": "unvalidated", "success": None, "source": "unavailable",
-                "reason": f"expected one fresh appendix_qa.json; found {len(reports)}"}
+                "reason": f"expected one fresh {report_name}; found {len(reports)}"}
     try:
         report = json.loads(reports[0].read_text())
     except (OSError, ValueError) as error:
@@ -119,7 +128,33 @@ def relocate_artifact_references(artifact_root, old_root, new_root):
             atomic_json(report, updated)
 
 
-def collect_episode(task, output, *, seed=0, gelsight=False, random_start=True):
+def _perturbation_args(perturb_mm, perturbation, perturb_deg):
+    args = []
+    for value, flag in ((perturb_mm or None, "--perturb-mm"), (perturbation, "--perturbation"),
+                        (perturb_deg, "--perturb-deg")):
+        if value is not None:
+            args.extend((flag, str(value)))
+    return args
+
+
+def _validate_perturbation(task, perturb_mm, perturbation=None, perturb_deg=None):
+    if not np.isfinite(perturb_mm) or perturb_mm < 0:
+        raise ValueError("--perturb-mm must be finite and non-negative")
+    if perturb_mm and task not in PERTURB_TASKS:
+        raise ValueError(f"--perturb-mm is supported for {', '.join(PERTURB_TASKS)}")
+    if perturbation is not None and (task != "thread_nut_onto_screw_from_table"
+                                     or perturbation not in ARM_PERTURBATIONS):
+        raise ValueError("lateral, drop, yaw and tilt are disturbances for thread_nut_onto_screw_from_table")
+    if perturb_mm and perturbation not in (None, "lateral"):
+        raise ValueError("--perturb-mm sets a lateral displacement")
+    if perturb_deg is not None and (perturbation not in ("yaw", "tilt")
+                                    or not np.isfinite(perturb_deg) or perturb_deg <= 0):
+        raise ValueError("--perturb-deg must be positive and finite and requires yaw or tilt")
+
+
+def collect_episode(task, output, *, seed=0, gelsight=False, random_start=True, perturb_mm=0.0,
+                    perturbation=None, perturb_deg=None):
+    _validate_perturbation(task, perturb_mm, perturbation, perturb_deg)
     spec = _spec(task)
     if gelsight and not spec.gelsight:
         raise ValueError(f"{task} is not registered as GelSight-capable")
@@ -135,17 +170,20 @@ def collect_episode(task, output, *, seed=0, gelsight=False, random_start=True):
                PYTHONHASHSEED=str(seed))
     command = [sys.executable, "-m", "force_bench.data.collect", "--_worker", "--task", task, "--seed", str(seed),
                *([] if random_start else ["--nominal-start"])]
-    task_args = task_arguments(spec, seed, random_start)
+    command.extend(_perturbation_args(perturb_mm, perturbation, perturb_deg))
+    task_args = task_arguments(spec, seed, random_start, perturb_mm=perturb_mm,
+                               perturbation=perturbation, perturb_deg=perturb_deg)
     print(f"[collect] task={task} seed={seed} gelsight={gelsight}; staging={staging}", flush=True)
     log_path = staging / "worker.log"
     with log_path.open("w") as log:
         process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
-    outcome = qa_outcome(artifact_root, returncode=process.returncode)
+    report_name = "rollout_qa.json" if task == "nut_bolt" else "appendix_qa.json"
+    outcome = qa_outcome(artifact_root, returncode=process.returncode, report_name=report_name)
     episodes = discover_episodes(staging / "episodes")
     if not episodes:
         failure = output / f"failed_{task}_{token}"
         atomic_json(staging / "collection_failure.json", {"task": task, "seed": seed, "outcome": outcome,
-                    "reason": "no aligned Rig episode produced; standalone/mechanism rigs are not supported"})
+                    "reason": "task did not write an aligned episode; see worker.log"})
         os.rename(staging, failure)
         raise RuntimeError(f"No episode produced for {task}; inspect {failure / 'worker.log'}")
     published = []
@@ -160,7 +198,7 @@ def collect_episode(task, output, *, seed=0, gelsight=False, random_start=True):
         metadata["collection"] = {"command": command, "gelsight": gelsight, "returncode": process.returncode,
                                    "seed_scope": "Python random, NumPy global generator, PYTHONHASHSEED; task-local fixed RNGs may override",
                                    "task_arguments": task_args, "segment_index": index,
-                                   "start": "random (--seed)" if "--seed" in task_args else "nominal",
+                                   "start": "random (--seed)" if not (perturb_mm or perturbation) and "--seed" in task_args else "nominal",
                                    "segment_count": len(episodes)}
         name = f"{task}_{token}" + (f"_segment{index}" if len(episodes) > 1 else "")
         metadata["episode_id"] = name
@@ -194,16 +232,27 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--nominal-start", action="store_true",
                         help="every episode at the task's nominal start, also for tasks that take --seed")
+    parser.add_argument("--perturb-mm", type=float, default=0.0,
+                        help="maximum disturbance in mm: lateral misalignment on thread_nut_onto_screw_from_table, "
+                             "axial spindle bump on nut_bolt (default: 0)")
+    parser.add_argument("--perturbation", choices=ARM_PERTURBATIONS, help="FR3 nut-threading disturbance")
+    parser.add_argument("--perturb-deg", type=float, help="target yaw slip or wrist tilt in degrees")
     parser.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.episodes < 1 or args.seed < 0 or args.seed + args.episodes > 2**32:
         parser.error("episodes must be positive and seeds must be in [0, 2**32)")
+    try:
+        _validate_perturbation(args.task, args.perturb_mm, args.perturbation, args.perturb_deg)
+    except ValueError as error:
+        parser.error(str(error))
     if args._worker:
-        _worker(args.task, args.seed, random_start=not args.nominal_start)
+        _worker(args.task, args.seed, random_start=not args.nominal_start, perturb_mm=args.perturb_mm,
+                perturbation=args.perturbation, perturb_deg=args.perturb_deg)
         return 0
     for index in range(args.episodes):
         collect_episode(args.task, args.output, seed=args.seed + index, gelsight=args.gelsight,
-                        random_start=not args.nominal_start)
+                        random_start=not args.nominal_start, perturb_mm=args.perturb_mm,
+                        perturbation=args.perturbation, perturb_deg=args.perturb_deg)
     return 0
 
 

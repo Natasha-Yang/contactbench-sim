@@ -125,6 +125,34 @@ def test_collector_captures_command_before_solver_and_actual_next_state(tmp_path
     assert episode["action_feedforward"].shape == (1, 9)
 
 
+def test_rollout_disturbance_keeps_the_expert_action_clean(tmp_path, monkeypatch):
+    from force_bench.rig import Rig
+
+    monkeypatch.setenv("TB_COLLECT_DIR", str(tmp_path))
+    monkeypatch.setattr("force_bench.data.collection.provenance", lambda: {})
+    rig = fake_rig()
+    rig.probes = {}
+    rig.rec = None
+
+    def step_frame():
+        rig.s0.joint_q[:] = rig.control.joint_target_q
+
+    rig.step_frame = step_frame
+
+    def control(_):
+        rig.control.joint_target_q[:] = 1.0
+
+    def disturb(_):
+        rig.control.joint_target_q[:] += 0.5
+        return {"applied_action": rig.control.joint_target_q.copy()}
+
+    Rig.run(rig, 1 / rig.fps, control, disturb_cb=disturb)
+    episode = load_episode(discover_episodes(tmp_path)[0])
+    np.testing.assert_array_equal(episode["actions"][0], np.full(9, 1.0))
+    np.testing.assert_array_equal(episode["applied_action"][0], np.full(9, 1.5))
+    np.testing.assert_array_equal(episode["observations"][-1, :9], np.full(9, 1.5))
+
+
 def test_tactile_initial_invalid_and_area_average_preserves_mean():
     rig = fake_rig()
     rig.tactile_frames = {"gel_left": [], "gel_right": []}
@@ -155,6 +183,27 @@ def test_missing_or_malformed_qa_is_never_success(tmp_path):
     assert qa_outcome(tmp_path, returncode=0)["success"] is False
     report.write_text('{"pass":true}')
     assert qa_outcome(tmp_path, returncode=0)["success"] is True
+
+
+def test_standalone_qa_is_only_used_for_the_selected_report(tmp_path):
+    (tmp_path / "rollout_qa.json").write_text('{"pass":true}')
+    assert qa_outcome(tmp_path, returncode=0)["success"] is None
+    assert qa_outcome(tmp_path, returncode=0, report_name="rollout_qa.json")["success"] is True
+
+
+@pytest.mark.parametrize("mode", ["lateral", "drop", "yaw", "tilt"])
+def test_articulated_nut_disturbances_are_forwarded_with_episode_seed(mode):
+    from force_bench.data.collect import _spec, _validate_perturbation, task_arguments
+
+    task = "thread_nut_onto_screw_from_table"
+    angle = 12.0 if mode == "yaw" else None
+    _validate_perturbation(task, 0.0, mode, angle)
+    args = task_arguments(_spec(task), 31, random_start=False, perturbation=mode, perturb_deg=angle)
+    assert args[:2] == ["--perturbation", mode] and args[-2:] == ["--seed", "31"]
+    if angle is not None:
+        assert args[2:4] == ["--perturb-deg", "12.0"]
+    with pytest.raises(ValueError):
+        _validate_perturbation("nut_bolt", 0.0, mode, angle)
 
 
 def test_published_tactile_scene_references_moved_mesh(tmp_path):

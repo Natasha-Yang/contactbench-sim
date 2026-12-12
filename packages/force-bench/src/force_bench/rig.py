@@ -727,7 +727,7 @@ class Rig:
                 self.substep_hook()
         self.solver.update_contacts(self.contacts, self.s0)
 
-    def run(self, duration, control_cb, extra_forces_cb=None, print_every=20):
+    def run(self, duration, control_cb, extra_forces_cb=None, print_every=20, *, disturb_cb=None):
         newton.use_coord_layout_targets = True
         frame_dt = 1.0 / self.fps
         n = int(duration * self.fps)
@@ -741,6 +741,8 @@ class Rig:
                 control_cb(t)
                 if collection is not None:
                     collection.after_control()
+                # Record the expert command before applying any external disturbance.
+                disturbance = disturb_cb(t) if disturb_cb is not None else None
                 # COLLISION CADENCE IS A GRASP PARAMETER.  XPBD dry friction is a
                 # positional constraint on the contact ANCHORS recorded by
                 # collide(): the tangential correction is clamped to mu*lambda_n
@@ -764,7 +766,7 @@ class Rig:
                 if extra_forces_cb:
                     forces.update(extra_forces_cb(self.s0, t))
                 if collection is not None:
-                    collection.after_step(t)
+                    collection.after_step(t, extra=disturbance)
                 if self.rec is not None:
                     self.rec.capture(self.s0, t, forces=forces)
                 if fi % print_every == 0:

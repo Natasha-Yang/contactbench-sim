@@ -113,6 +113,7 @@ Run:  python -m force_bench.appendix_tasks.thread_nut_onto_screw_from_table
 
 from __future__ import annotations
 
+import argparse
 import os
 
 import numpy as np
@@ -133,6 +134,7 @@ from force_bench.appendix_tasks.common import (
     appendix_rig, RobotContactProbe, StopRun, check_released_and_clear,
     save_appendix_verdict)
 from force_bench.appendix_tasks import _nut_table_scene as SC
+from force_bench.data.collect import ARM_PERTURBATIONS, _validate_perturbation
 from force_bench.geometry import world_T
 from force_bench.probes import ForceProbe
 from force_bench.rig import make_solver
@@ -223,6 +225,27 @@ T_SEARCH_HOLD = 0.6               # s at the window end, wrist still, touch
 # thread any more -- open, retreat, stop (the verdict then fails honestly)
 FAULT_XY = 0.0020
 FAULT_TILT_DEG = 8.0
+RECOVER_XY = 0.0015               # stop descending when the measured nut drifts off axis
+REALIGNED_XY = 0.00035
+RETRACT_Z = 0.006
+TILT_BIND_DEG = 2.0
+TILT_BIND_N = 2.5
+BACKOFF_YAW = np.radians(38.0)
+BACKOFF_RISE = 0.00014
+TILT_PULSE_S = 0.64
+RETRACT_TIME = 0.55
+ALIGN_HOLD = 0.12
+DISTURBANCE_RAMP = 0.16
+DISTURBANCE_HOLD = 0.16
+REALIGNED_TILT_DEG = 2.0
+DROP_SEPARATION = 0.016          # lost nut, measured below the gripper TCP
+YAW_SLIP_DEG = 6.0
+YAW_TORQUE_MAX = 0.085           # N m, limited relative-yaw servo on the free nut
+PICK_CLEAR_Z = TCP_PICK_Z + 0.040
+DROP_APPROACH_Z = 0.067
+DROP_XY_MIN = (-0.020, -0.058)    # table area near the bolt with clearance for both fingers
+DROP_XY_MAX = (0.014, -0.045)
+YAW_RESEATED_DEG = 3.0
 
 # ── forward strokes ─────────────────────────────────────────────────────
 N_STROKES_MAX = 9                 # budget; the strokes stop at engagement
@@ -234,7 +257,8 @@ FLOOR_DROP = 0.0090               # TCP may follow the nut <= 9 mm down
 
 ORDER = ["settle", "descend", "pre", "close", "hold", "lift", "carry", "align",
          "lower", "land", "search", "search_hold", "click", "thread",
-         "settle_flank", "release", "retreat", "still"]
+         "settle_flank", "release", "retreat", "still", "recover_lift", "recover_align",
+         "regrasp_wait", "yaw_reseat", "tilt_unload", "tilt_backoff"]
 
 
 def smooth5(u):
@@ -257,13 +281,18 @@ def tilt_deg(q) -> float:
     return float(np.degrees(np.arccos(np.clip(R[2, 2], -1.0, 1.0))))
 
 
+def wrap_yaw(angle):
+    return (angle + np.pi) % (2.0 * np.pi) - np.pi
+
+
 class Expert:
     """Phase machine for pick -> carry -> align -> land -> search -> thread
     -> release.  Everything except the threading strokes is commanded here;
     the strokes are nut_bolt_arm's RegraspDriver, instantiated at the
     measured state once the thread start is found."""
 
-    def __init__(self, rig, y_pick, y_land, nut_xy0):
+    def __init__(self, rig, y_pick, y_land, nut_xy0, *, perturb_mm=0.0, perturbation=None,
+                 perturb_deg=None, seed=0):
         self.rig = rig
         self.ni = rig.builder.body_label.index("nut")       # = model index
         self.wi = rig.builder.body_label.index("fr3/fr3_link7")
@@ -286,6 +315,28 @@ class Expert:
         self._last_seg = None
         self.search = {}
         self.T_off = None                      # link7 -> TCP (set after finalize)
+        rng = np.random.default_rng(seed)
+        self.perturbation = perturbation or ("lateral" if perturb_mm else None)
+        self.disturb_sign = float(rng.choice([-1, 1]))
+        self.disturb_xy = np.array([self.disturb_sign * (perturb_mm or 5.0) / 1000.0, 0.0])
+        self.disturb_angle = self.disturb_sign * np.radians(perturb_deg or (10.0 if self.perturbation == "tilt" else 12.0))
+        timing = {"drop": (0.76 * T_CARRY, 0.84 * T_CARRY),
+                  "yaw": (0.54, 0.64), "tilt": (0.80, 0.90)}
+        self.disturb_delay = float(rng.uniform(*timing.get(self.perturbation, (0.18, 0.36))))
+        self.drop_waypoint = rng.uniform(DROP_XY_MIN, DROP_XY_MAX) if self.perturbation == "drop" else None
+        self.disturb_anchor = None
+        self.disturb_start = None
+        self.before_drop_cadence = getattr(rig, "collide_substep_override", None)
+        self.peak_misalignment = 0.0
+        self.peak_tilt = 0.0
+        self.peak_bind_force = 0.0
+        self.peak_yaw_slip = 0.0
+        self.yaw_in_pinch = 0.0
+        self.pinch_yaw_ref = None
+        self.nut_tau_dof = None
+        self.nut_torque = 0.0
+        self.aligned_since = None
+        self.level_adjust = np.zeros(2)
 
     # ── helpers ──────────────────────────────────────────────────────────
     def last(self, name, key="force"):
@@ -298,6 +349,16 @@ class Expert:
 
     def tcp_meas(self, bq):
         return (world_T(bq[self.wi]) @ self.T_off)[:3, 3]
+
+    def grasp_orientation(self, yaw):
+        q = down_grasp_quat(yaw)
+        angle = float(np.linalg.norm(self.level_adjust))
+        if angle:
+            c, s = np.cos(yaw), np.sin(yaw)
+            a, b = self.level_adjust / angle
+            axis = wp.vec3(float(c * a - s * b), float(s * a + c * b), 0.0)
+            q = wp.mul(wp.quat_from_axis_angle(axis, angle), wp.quat(*q))
+        return q
 
     def goto(self, name, t):
         if self.stop_after and self.phase == self.stop_after:
@@ -325,12 +386,125 @@ class Expert:
         return bool(np.linalg.norm(nut[:2] - SC.BOLT_AXIS) < FAULT_XY
                     and tilt_deg(nut) < FAULT_TILT_DEG)
 
+    def _thread_command(self):
+        ctl = self.drv.ctl
+        xy = self.drv.tcp0[:2] + ctl["xy"] + ctl["aside"]
+        return np.array([*xy, ctl["z"]]), ctl["yaw"] + YAW_BIAS, ctl["fingers"], self.drv._relax
+
+    def _tilt_trigger(self, t, nz):
+        if self.phase != "thread":
+            return False
+        seg = self.drv.ctl["seg"]
+        return (seg is not None and seg["kind"] == "stroke" and seg["idx"] >= 1
+                and t - self.t_thr0 - seg["t0"] >= self.disturb_delay
+                and self.thread_entry_z - nz >= 0.00045
+                and self.thread_entry_yaw - self.nut_yaw.total >= 2 * np.pi * 0.35
+                and nz <= SC.THREAD_TOP + 0.0005)
+
+    def _level_nut(self, nut):
+        axis = world_T(nut)[:3, 2]
+        c, sn = np.cos(self.yaw), np.sin(self.yaw)
+        correction = np.array([c * axis[1] - sn * axis[0], -sn * axis[1] - c * axis[0]])
+        self.level_adjust += np.clip(0.10 * correction, -0.003, 0.003)
+        magnitude = np.linalg.norm(self.level_adjust)
+        if magnitude > np.radians(12.0):
+            self.level_adjust *= np.radians(12.0) / magnitude
+
+    def apply_disturbance(self, t):
+        """Apply the disturbance after the clean action has been recorded."""
+        mode = self.perturbation
+        phase = {"drop": "carry", "yaw": "lift", "tilt": "thread", "lateral": "land"}[mode]
+        nut_xyz = self.rig.s0.body_q.numpy()[self.ni, :3] if mode == "tilt" and self.phase == "thread" else None
+        if mode == "tilt":
+            ready = self.disturb_start is None and self._tilt_trigger(t, nut_xyz[2] if nut_xyz is not None else 0.0)
+        else:
+            ready = self.phase == phase and t - self.t_phase >= self.disturb_delay
+        if self.disturb_start is None and "repick_s" not in self.ev and ready:
+            self.disturb_start = t
+            self.disturb_anchor = self.p[:2].copy()
+            self.ev["disturbance_start_s"] = t
+            self.ev["disturbance_type"] = mode
+            self.ev["disturbance_phase"] = phase
+            nut_xyz = self.rig.s0.body_q.numpy()[self.ni, :3]
+            self.ev["disturbance_nut_z0"] = float(nut_xyz[2])
+            if mode in ("drop", "yaw"):
+                self.disturb_f0 = self.f + self.relax
+            if mode == "drop":
+                self.ev["drop_approach_xy_mm"] = (self.drop_waypoint * 1000).round(2).tolist()
+                self.before_drop_cadence = getattr(self.rig, "collide_substep_override", None)
+                # The free nut can reach the table between control frames.
+                self.rig.collide_substep_override = True
+            if mode == "lateral":
+                self.ev["disturbance_target_x_mm"] = float(self.disturb_xy[0] * 1000)
+            if mode in ("yaw", "tilt"):
+                self.ev["disturbance_target_deg"] = float(np.degrees(self.disturb_angle))
+            if mode == "tilt":
+                self.ev["engaged_descent_mm"] = float(1000 * (self.thread_entry_z - nut_xyz[2]))
+                self.ev["engaged_forward_turns"] = (self.thread_entry_yaw - self.nut_yaw.total) / (2 * np.pi)
+            print(f"[{NAME}] t={t:6.2f}s injected {mode} disturbance")
+        delta = np.zeros(2)
+        roll = torque = finger_override = 0.0
+        if self.disturb_start is not None:
+            elapsed = t - self.disturb_start
+            duration = 2 * DISTURBANCE_RAMP + DISTURBANCE_HOLD
+            profile = smooth5(min(elapsed, duration - elapsed) / DISTURBANCE_RAMP)
+            if mode == "drop" and elapsed < 0.60:
+                finger_override = self.disturb_f0 + (FINGER_OPEN_PICK - self.disturb_f0) * smooth5(elapsed / 0.32)
+            if mode == "yaw" and elapsed < 0.20:
+                error = self.disturb_angle - self.yaw_in_pinch
+                spin = float(self.rig.s0.body_qd.numpy()[self.ni, 5])
+                envelope = smooth5(min(elapsed, 0.20 - elapsed) / 0.06)
+                torque = float(np.clip(0.8 * error - 0.002 * spin, -YAW_TORQUE_MAX, YAW_TORQUE_MAX)) * envelope
+                finger_override = self.disturb_f0 + (FINGER_GRIP + 0.00065 - self.disturb_f0) * envelope
+            if mode == "lateral" and profile > 0:
+                delta = profile * (self.disturb_anchor + self.disturb_xy - self.p[:2])
+            if mode == "tilt":
+                roll = self.disturb_angle * smooth5(min(elapsed, TILT_PULSE_S - elapsed) / 0.24)
+        rig = self.rig
+        if delta.any() or roll:
+            # Restore the clean IK warm-start as well as recording the clean command.
+            ik_q = rig.ik.joint_q.numpy().copy()
+            try:
+                p, yaw, fingers, relax = self._thread_command() if self.phase == "thread" else (
+                    self.p.copy(), self.yaw, self.f, self.relax)
+                p[:2] += delta
+                q = self.grasp_orientation(yaw)
+                if roll:
+                    turn = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(roll))
+                    center = rig.s0.body_q.numpy()[self.ni, :3]
+                    p = center + np.asarray(wp.quat_rotate(turn, wp.vec3(*(p - center))))
+                    q = wp.mul(turn, wp.quat(*q))
+                rig.drive_arm(p, q, fingers=float(np.clip(fingers + relax, 0.0, 0.04)))
+            finally:
+                rig.ik.joint_q.assign(ik_q)
+        applied = rig.control.joint_target_q.numpy()
+        if finger_override:
+            applied[7:9] = finger_override
+            rig.control.joint_target_q.assign(applied)
+        if torque != self.nut_torque:
+            effort = rig.control.joint_f.numpy()
+            effort[self.nut_tau_dof] = torque
+            rig.control.joint_f.assign(effort)
+            self.nut_torque = torque
+        return {"applied_action": applied[:9], "disturbance_xy_m": delta, "disturbance_roll_rad": roll,
+                "disturbance_yaw_torque_Nm": torque, "disturbance_finger_target_m": finger_override}
+
+    def _start_regrasp_wait(self, t):
+        self.ev["regrasp_wait_z0"] = float(self.p[2])
+        self.ev["regrasp_wait_f0"] = float(self.rig.s0.joint_q.numpy()[7:9].mean())
+        self.aligned_since = None
+        self.goto("regrasp_wait", t)
+
     def _fault(self, t, nut, why):
         """Abort: release where the hand is, retreat, stop."""
         self.ev["fault"] = {"t": round(t, 3), "phase": self.phase, "why": why,
                             "nut_xyz_mm": (np.asarray(nut[:3]) * 1e3).round(2).tolist(),
                             "tilt_deg": round(tilt_deg(nut), 2)}
         print(f"[{NAME}] FAULT at t={t:.2f}s in {self.phase}: {why}")
+        if self.phase in ("yaw_reseat", "tilt_unload", "tilt_backoff"):
+            raise StopRun
+        if self.perturbation == "drop" and self.disturb_start is not None:
+            self.rig.collide_substep_override = self.before_drop_cadence
         if self.phase == "thread":
             ctl = self.drv.ctl
             self.p = np.array([self.drv.tcp0[0] + ctl["xy"][0], self.drv.tcp0[1] + ctl["xy"][1],
@@ -348,6 +522,47 @@ class Expert:
         nut = bq[self.ni]
         nz = float(nut[2])
         nyaw = self.nut_yaw.update(nut)
+        lateral_error = float(np.linalg.norm(nut[:2] - SC.BOLT_AXIS))
+        mode = self.perturbation
+        nut_tilt = tilt_deg(nut) if mode else 0.0
+        if mode == "yaw":
+            tcp = world_T(bq[self.wi]) @ self.T_off
+            relative_yaw = wrap_yaw(self.nut_yaw.prev - np.arctan2(tcp[1, 0], tcp[0, 0]))
+            if self.phase == "lift" and self.pinch_yaw_ref is None:
+                self.pinch_yaw_ref = relative_yaw
+            if self.pinch_yaw_ref is not None:
+                self.yaw_in_pinch = wrap_yaw(relative_yaw - self.pinch_yaw_ref)
+        if self.disturb_start is not None and "retry_s" not in self.ev:
+            self.peak_misalignment = max(self.peak_misalignment, lateral_error)
+            self.peak_tilt = max(self.peak_tilt, nut_tilt)
+            if mode == "tilt" and nut_tilt >= TILT_BIND_DEG:
+                self.peak_bind_force = max(self.peak_bind_force, float(self.last("seat")))
+            if mode == "drop" and "recovery_start_s" not in self.ev:
+                self.ev["disturbance_nut_z0"] = max(self.ev["disturbance_nut_z0"], nz)
+            if mode == "yaw" and min(self.last("finL"), self.last("finR")) >= F_TOUCH_PAD:
+                self.peak_yaw_slip = max(self.peak_yaw_slip, abs(np.degrees(self.yaw_in_pinch)))
+        if "recovery_start_s" not in self.ev:
+            if (mode == "drop" and self.phase in ("carry", "align") and self.tcp_meas(bq)[2] - nz >= DROP_SEPARATION
+                    and max(self.last("finL"), self.last("finR")) < F_TOUCH_PAD):
+                self.ev["recovery_start_s"] = t
+                self._start_regrasp_wait(t)
+            elif mode == "yaw" and self.phase == "lift" and self.peak_yaw_slip >= YAW_SLIP_DEG:
+                self.ev["recovery_start_s"] = t
+                self.aligned_since = None
+                self.goto("yaw_reseat", t)
+        if self.phase == "land" and mode == "lateral" and lateral_error >= RECOVER_XY and nut_tilt < FAULT_TILT_DEG:
+            self.ev["recovery_start_s"] = t
+            self.ev["recovery_z0"] = nz
+            self.ev["retract_from"] = float(self.p[2])
+            self.p[:2] = self.tcp_meas(bq)[:2]
+            self.aligned_since = None
+            self.goto("recover_lift", t)
+        if (self.phase == "thread" and mode == "tilt" and self.disturb_start is not None
+                and "recovery_start_s" not in self.ev and self.peak_bind_force >= TILT_BIND_N):
+            self.p, self.yaw, self.f, self.relax = self._thread_command()
+            self.ev["recovery_start_s"] = t
+            self.ev["bind_tcp_gap"] = float(self.p[2] - nz)
+            self.goto("tilt_unload", t)
         if self.phase in ("land", "search", "search_hold", "click", "thread") \
                 and not self.on_axis(nut):
             self._fault(t, nut, "nut off the bolt axis or tilted")
@@ -355,6 +570,7 @@ class Expert:
         k = self.phase
         if k == "settle":
             if s >= T_SETTLE:
+                self.ev["first_descend_s"] = t
                 self.goto("descend", t)
         elif k == "descend":
             self.p = self.hover + (self.grasp - self.hover) * smooth5(s / T_DESC)
@@ -379,12 +595,20 @@ class Expert:
             self.f = FINGER_GRIP
             self.admittance()
             if s >= T_HOLD:
+                self.ev.setdefault("first_lift_s", t)
                 self.ev["z_lift0"] = self.p[2]
                 self.goto("lift", t)
         elif k == "lift":
             self.admittance()
-            self.p[2] = self.ev["z_lift0"] + (CARRY_Z - self.ev["z_lift0"]) * smooth5(s / T_LIFT)
+            z0 = self.ev["z_lift0"]
+            self.p[2] = z0 + (CARRY_Z - z0) * smooth5(s / T_LIFT)
+            if "repick_s" in self.ev and nz >= 0.030:
+                if min(self.last("finL"), self.last("finR")) > 1.0:
+                    self.ev.setdefault("repicked_s", t)
             if s >= T_LIFT:
+                if "repick_s" in self.ev and "repicked_s" not in self.ev:
+                    self._fault(t, nut, "could not lift the nut after dropping it")
+                    return
                 tm = self.tcp_meas(bq)
                 d = nut[:2] - tm[:2]
                 dy = self.y_land - self.y_pick
@@ -397,7 +621,51 @@ class Expert:
                 self.ev["carry_to"] = np.array([
                     SC.BOLT_AXIS[0] - (c * d[0] - sn * d[1]),
                     SC.BOLT_AXIS[1] - (sn * d[0] + c * d[1]), CARRY_Z])
+                if mode == "drop" and "repick_s" not in self.ev:
+                    self.ev["carry_to"] += [*self.drop_waypoint, DROP_APPROACH_Z - CARRY_Z]
                 self.goto("carry", t)
+        elif k == "yaw_reseat":
+            # Hold the nut in free space. Closing on its opposing flats removes
+            # the residual slip while the normal pinch-force servo limits load.
+            self.admittance()
+            self.f = FINGER_GRIP - 0.00015 * smooth5(s / 0.30)
+            yaw_error = abs(np.degrees(self.yaw_in_pinch))
+            if yaw_error <= YAW_RESEATED_DEG and min(self.last("finL"), self.last("finR")) > 1.0:
+                if self.aligned_since is None:
+                    self.aligned_since = t
+                elif s >= 0.30 and t - self.aligned_since >= ALIGN_HOLD:
+                    self.ev["retry_s"] = t
+                    self.ev["reseated_yaw_error_deg"] = float(yaw_error)
+                    self.ev["z_lift0"] = self.p[2]
+                    self.f = FINGER_GRIP
+                    self.goto("lift", t)
+            else:
+                self.aligned_since = None
+            if s > 1.5 and self.phase == "yaw_reseat":
+                self._fault(t, nut, "nut did not reseat in the pinch")
+        elif k == "regrasp_wait":
+            f0 = self.ev["regrasp_wait_f0"]
+            self.f = f0 + (FINGER_OPEN_PICK - f0) * smooth5(s / 0.36)
+            self.relax = 0.0
+            z0 = self.ev["regrasp_wait_z0"]
+            self.p[2] = z0 + (max(z0, PICK_CLEAR_Z) - z0) * smooth5(s / 0.55)
+            if self.last("table") >= 0.045 and nut_tilt <= 3.0:
+                if self.aligned_since is None:
+                    self.aligned_since = t
+                if s >= 0.55 and t - self.aligned_since >= 0.20:
+                    self.ev["repick_s"] = t
+                    self.ev["regrasp_table_z"] = nz
+                    self.ev["drop_landing_xy_m"] = nut[:2].tolist()
+                    self.ev["retry_s"] = t
+                    rig.collide_substep_override = self.before_drop_cadence
+                    self.hover = self.p.copy()
+                    self.grasp = np.array([nut[0], nut[1], TCP_PICK_Z])
+                    self.yaw = self.y_pick = flat_pinch_yaw(self.nut_yaw.prev, self.y_land)
+                    self.goto("descend", t)
+            else:
+                self.aligned_since = None
+            if s > 2.0 and self.phase == "regrasp_wait":
+                self._fault(t, nut, "nut did not settle flat for regrasp")
         elif k == "carry":
             self.admittance()
             a = smooth5(s / T_CARRY)
@@ -408,10 +676,73 @@ class Expert:
         elif k == "align":
             self.admittance()
             self.xy_servo(nut[:2])
-            if s >= T_ALIGN:
+            if mode == "drop" and "repick_s" not in self.ev:
+                if s >= 1.2:
+                    self._fault(t, nut, "opening during carry did not produce a measurable drop")
+            elif s >= T_ALIGN:
+                self.ev.setdefault("first_lower_s", t)
                 self.ev["lower_from"] = self.p[2]
                 self.ev["lower_to"] = self.p[2] + (Z_PRELAND - nz)
                 self.goto("lower", t)
+        elif k == "recover_lift":
+            self.admittance()
+            self.p[2] = self.ev["retract_from"] + RETRACT_Z * smooth5(s / RETRACT_TIME)
+            lift = nz - self.ev["recovery_z0"]
+            if s >= RETRACT_TIME and lift >= 0.004:
+                self.ev["retry_lift_mm"] = lift * 1000
+                self.goto("recover_align", t)
+            elif s > 1.5:
+                self._fault(t, nut, "nut did not lift clear during realignment")
+        elif k == "recover_align":
+            self.admittance()
+            self.xy_servo(nut[:2])
+            if lateral_error > REALIGNED_XY or nut_tilt >= FAULT_TILT_DEG:
+                self.aligned_since = None
+            elif self.aligned_since is None:
+                self.aligned_since = t
+            elif t - self.aligned_since >= ALIGN_HOLD:
+                self.ev["retry_s"] = t
+                self.ev["retry_axis_error_mm"] = lateral_error * 1000
+                self.ev["retry_tilt_deg"] = nut_tilt
+                self.ev["lower_from"] = self.p[2]
+                self.ev["lower_to"] = self.p[2] + (Z_PRELAND - nz)
+                self.goto("lower", t)
+            if s > 2.0 and self.phase == "recover_align":
+                self._fault(t, nut, "nut did not realign after retracting")
+        elif k == "tilt_unload":
+            self.admittance()
+            # Hold rotation while the opposing flanks are loaded. Recenter
+            # and level the held nut once the external roll is removed.
+            if t - self.disturb_start >= TILT_PULSE_S:
+                self.xy_servo(nut[:2])
+                if nut_tilt >= 0.75:
+                    self._level_nut(nut)
+                if nut_tilt < 3.0 and self.seat_F(3) < 4.0:
+                    self.ev.update(backoff_start_s=t, backoff_z0=nz, backoff_yaw0=nyaw,
+                                   backoff_cmd_yaw0=self.yaw)
+                    self.goto("tilt_backoff", t)
+            if s > 2.0 and self.phase == "tilt_unload":
+                self._fault(t, nut, "tilted thread contact did not unload")
+        elif k == "tilt_backoff":
+            self.admittance()
+            self.xy_servo(nut[:2])
+            if nut_tilt >= 0.75:
+                self._level_nut(nut)
+            reverse = nyaw - self.ev["backoff_yaw0"]
+            z_helix = self.ev["backoff_z0"] + SC.LEAD * max(0.0, reverse) / (2 * np.pi)
+            z_goal = float(np.clip(nz, z_helix - 0.00025, z_helix + 0.00018)) + self.ev["bind_tcp_gap"]
+            self.p[2] += float(np.clip(z_goal - self.p[2], -V_UP, V_UP))
+            lead = self.yaw - self.ev["backoff_cmd_yaw0"] - reverse
+            if lead < 0.28 and self.seat_F(3) < F_PANIC:
+                self.yaw = min(self.yaw + 0.8 / rig.fps, YAW0 + YAW_BIAS)
+            rise = nz - self.ev["backoff_z0"]
+            if reverse >= BACKOFF_YAW and rise >= BACKOFF_RISE and nut_tilt < REALIGNED_TILT_DEG and lateral_error < 0.0005:
+                self.ev.update(retry_s=t, backoff_deg=float(np.degrees(reverse)), backoff_rise_mm=rise * 1000,
+                               retry_tilt_deg=nut_tilt)
+                self._start_thread(t, bq)
+                self.goto("thread", t)
+            elif s > 3.0:
+                self._fault(t, nut, "nut did not climb the thread during backoff")
         elif k == "lower":
             self.admittance()
             self.xy_servo(nut[:2])
@@ -518,7 +849,7 @@ class Expert:
                 self.done = True
                 raise StopRun
         if k not in ("thread",):
-            rig.drive_arm(self.p, down_grasp_quat(self.yaw),
+            rig.drive_arm(self.p, self.grasp_orientation(self.yaw),
                           fingers=float(np.clip(self.f + self.relax, 0.0, 0.04)))
         if k == "lift" and "tcp_off" not in self.ev and s >= T_LIFT - 2.0 / rig.fps:
             self.ev["tcp_off"] = float(self.p[2] - nz)
@@ -562,11 +893,15 @@ class Expert:
                             f_seat=NA.F_SEAT, lead_m=SC.LEAD, axis_xy=SC.BOLT_AXIS.copy(),
                             yaw_bias=YAW_BIAS, f_grip_max=F_GRIP_MAX, f_grip_ok=F_GRIP_OK,
                             relax_open_max=RELAX_OPEN_MAX, relax_close_max=RELAX_CLOSE_MAX,
-                            relax_rate=RELAX_RATE)
+                            relax_rate=RELAX_RATE, grasp_orientation=self.grasp_orientation)
         drv.ctl["fingers"] = self.f
         drv._relax = self.relax
         self.drv = drv
         self.t_thr0 = t
+        self._last_seg = None
+        self.thread_entry_z = float(nut[2])
+        self.thread_entry_yaw = self.nut_yaw.total
+        self.ev.setdefault("first_thread_s", t)
         self.ev["thread_z0_mm"] = float(nut[2]) * 1e3
         self.ev["thread_axis_xy_mm"] = (tm[:2] * 1e3).round(3).tolist()
         print(f"[{NAME}] thread start: nut z {nut[2]*1e3:.2f} mm, plan "
@@ -582,6 +917,8 @@ class Expert:
                 seg = s_
                 break
         kind = seg["kind"] if seg else "end"
+        if kind in ("open", "return"):
+            self.level_adjust *= 0.90
         prev = self._last_seg
         self._last_seg = kind
         engaged = nz <= SC.ENGAGED_Z - ENGAGE_MARGIN and self.on_axis(bq[self.ni])
@@ -606,7 +943,10 @@ class Expert:
         drv.control(tl)
 
 
-def main():
+def main(*, perturb_mm=0.0, perturbation=None, perturb_deg=None, seed=0):
+    _validate_perturbation(NAME, perturb_mm, perturbation, perturb_deg)
+    if seed < 0:
+        raise ValueError("seed must be non-negative")
     nut_yaw0 = np.radians(NUT_YAW0_DEG)
     y_land = -YAW0 + YAW_BIAS                      # start of the stroke window
     y_pick = flat_pinch_yaw(nut_yaw0, y_land)
@@ -618,7 +958,8 @@ def main():
         rig.builder.joint_target_kd[d] = NA.FINGER_KD
     sc = SC.build_scene(rig, nut_xy=SC.NUT_XY0, nut_yaw=nut_yaw0)
 
-    ex = Expert(rig, y_pick, y_land, SC.NUT_XY0)
+    ex = Expert(rig, y_pick, y_land, SC.NUT_XY0, perturb_mm=perturb_mm, perturbation=perturbation,
+                perturb_deg=perturb_deg, seed=seed)
     q0 = rig.solve_arm_start(ex.hover, down_grasp_quat(y_pick))
     rig.builder.joint_q[7:9] = [FINGER_OPEN_PICK, FINGER_OPEN_PICK]
     rig.builder.joint_target_q[7:9] = [FINGER_OPEN_PICK, FINGER_OPEN_PICK]
@@ -639,6 +980,15 @@ def main():
                               _env("NT_CAM_OZ", 0.1026)])
     cam2_t = np.array([0.0, 0.0, 0.040])
     cam2_p = cam2_t + np.array([-0.0618, -0.1071, 0.0402])
+    if ex.perturbation:
+        cam_t = np.array([0.0, 0.16, 0.33])
+        cam_p = cam_t + np.array([0.89, -0.91, 0.37])
+    if ex.perturbation in ("drop", "yaw"):
+        cam2_t = np.array([-0.028, 0.0, 0.033])
+        cam2_p = cam2_t + np.array([-0.095, -0.160, 0.080])
+    elif ex.perturbation == "tilt":
+        cam2_t = np.array([0.0, 0.0, 0.038])
+        cam2_p = cam2_t + np.array([-0.11, 0.07, 0.012])
     if os.environ.get("NT_PREVIEW"):
         # camera contact sheet from saved states, no physics (HP helper)
         from force_bench.appendix_tasks import _hang_plate as HP
@@ -664,6 +1014,9 @@ def main():
     }
     rig.solver = make_solver(rig.model, iterations=20)
     ni, wi = ex.ni, ex.wi
+    if ex.perturbation == "yaw":
+        nut_joint = rig.model.joint_child.numpy().tolist().index(ni)
+        ex.nut_tau_dof = int(rig.model.joint_qd_start.numpy()[nut_joint]) + 5
     log = []
 
     def extra(state, t):
@@ -695,10 +1048,15 @@ def main():
         out.update({"nut_z_mm": round(rec["nz"] * 1e3, 3),
                     "robot_object_contact_N": round(rec["robj"], 4),
                     "table_N": round(rec["table"], 4)})
+        if ex.perturbation:
+            out.update({"nut_axis_error_mm": round(float(np.linalg.norm(nut[:2] - SC.BOLT_AXIS)) * 1e3, 3),
+                        "nut_tilt_deg": round(rec["tilt"], 3),
+                        "nut_yaw_slip_deg": round(float(np.degrees(ex.yaw_in_pinch)), 3),
+                        "expert_phase": ex.phase})
         return out
 
     try:
-        rec = rig.run(T_BUDGET, ex.control, extra)
+        rec = rig.run(T_BUDGET, ex.control, extra, disturb_cb=ex.apply_disturbance if ex.perturbation else None)
     except StopRun:
         rec = rig.rec
         print(f"[{NAME}] rollout ended at t={len(rec.times) / rig.fps:.2f}s (phase {ex.phase})")
@@ -732,20 +1090,22 @@ def finish_qa(rig, ex, sc, paths, log):
         return (t >= a) & (t < b)
 
     # ── picked up from the table ─────────────────────────────────────────
-    w_rest = win(0.1, ts["descend"])
-    w_carry = win(ts["lift"] + 0.3, ts["lower"])
-    rise = float(L["nz"][win(ts["lift"], ts["lower"])].max() - sc["nut_p0"][2])
+    w_rest = win(0.1, ex.ev.get("first_descend_s", ts["descend"]))
+    first_lower = ex.ev.get("first_lower_s", ts["lower"])
+    pick_lift = ts["lift"] if ts["lift"] < first_lower else ex.ev.get("first_lift_s", ts["lift"])
+    w_carry = win(pick_lift + 0.3, first_lower)
+    rise = float(L["nz"][win(pick_lift, first_lower)].max(initial=sc["nut_p0"][2]) - sc["nut_p0"][2])
+    carry_table_peak = float(L["table"][w_carry].max(initial=0.0))
+    carry_pad_means = [float(L[pad][w_carry].mean()) if w_carry.any() else 0.0 for pad in ("fl", "fr")]
     picked = {
         "pass": bool(L["table"][w_rest].mean() > 0.5 * g and rise >= 0.030
-                     and L["table"][w_carry].max() < 0.01
-                     and min(L["fl"][w_carry].mean(), L["fr"][w_carry].mean()) > 1.0),
+                     and carry_table_peak < 0.01 and min(carry_pad_means) > 1.0),
         "start_on_table_contact_N": round(float(L["table"][w_rest].mean()), 4),
         "nut_weight_N": round(g, 4),
         "start_tilt_deg": round(float(L["tilt"][w_rest].max()), 2),
         "max_rise_above_start_mm": round(rise * 1e3, 1),
-        "table_contact_during_carry_max_N": round(float(L["table"][w_carry].max()), 4),
-        "pad_mean_during_carry_N": [round(float(L["fl"][w_carry].mean()), 2),
-                                    round(float(L["fr"][w_carry].mean()), 2)],
+        "table_contact_during_carry_max_N": round(carry_table_peak, 4),
+        "pad_mean_during_carry_N": [round(force, 2) for force in carry_pad_means],
         "nut_in_hand_xy_offset_mm": np.round(np.asarray(ex.ev.get("nut_in_hand_xy", [0, 0])) * 1e3,
                                              3).tolist(),
     }
@@ -762,7 +1122,7 @@ def finish_qa(rig, ex, sc, paths, log):
     grip = {
         "pass": bool(strokes_m.any() and L["fl"][strokes_m].mean() > 1.0
                      and L["fr"][strokes_m].mean() > 1.0
-                     and min(L["fl"][w_carry].mean(), L["fr"][w_carry].mean()) > 1.0),
+                     and min(carry_pad_means) > 1.0),
         "mean_pad_N_in_strokes": [round(float(L["fl"][strokes_m].mean()), 2) if strokes_m.any() else 0,
                                   round(float(L["fr"][strokes_m].mean()), 2) if strokes_m.any() else 0],
         "note": "the arm links are collision-filtered against the nut, the fingertips are not: "
@@ -864,6 +1224,58 @@ def finish_qa(rig, ex, sc, paths, log):
             "thread_start_search": start, "threads_fully_engaged": eng,
             "nut_stays_put_after_release": stays, "released_and_clear": rel,
             "robot_stopped": stopped}
+    if ex.perturbation == "lateral":
+        peak_mm = ex.peak_misalignment * 1000
+        target_mm = float(abs(ex.disturb_xy[0]) * 1000)
+        retry_delay = ex.ev.get("retry_s", 0.0) - ex.ev.get("disturbance_start_s", 0.0)
+        crit["recovered_from_misalignment"] = {
+            "pass": bool(peak_mm >= max(RECOVER_XY * 1000, 0.6 * target_mm)
+                         and "retry_s" in ex.ev and ex.ev["retry_s"] < ts["thread"]),
+            "peak_nut_axis_error_mm": round(peak_mm, 3),
+            "commanded_offset_mm": ex.ev.get("disturbance_target_x_mm"),
+            "retract_mm": round(ex.ev.get("retry_lift_mm", 0.0), 3),
+            "retry_axis_error_mm": round(ex.ev["retry_axis_error_mm"], 3) if "retry_s" in ex.ev else None,
+            "time_to_retry_s": round(retry_delay, 3) if "retry_s" in ex.ev else None,
+        }
+    elif ex.perturbation == "tilt":
+        crit["recovered_from_tilt"] = {
+            "pass": bool(ex.ev.get("disturbance_phase") == "thread" and ex.peak_bind_force >= TILT_BIND_N
+                         and "retry_s" in ex.ev and "backoff_deg" in ex.ev),
+            "commanded_tilt_deg": ex.ev.get("disturbance_target_deg"),
+            "engaged_descent_mm": ex.ev.get("engaged_descent_mm"),
+            "engaged_forward_turns": ex.ev.get("engaged_forward_turns"),
+            "peak_nut_tilt_deg": round(ex.peak_tilt, 2),
+            "peak_contact_while_tilted_N": round(ex.peak_bind_force, 2),
+            "backoff_deg": ex.ev.get("backoff_deg"),
+            "backoff_rise_mm": ex.ev.get("backoff_rise_mm"),
+            "retry_tilt_deg": ex.ev.get("retry_tilt_deg"),
+        }
+    elif ex.perturbation == "drop":
+        repicked = ex.ev.get("repicked_s", float("inf")) < ts["thread"]
+        settled_z = ex.ev.get("regrasp_table_z")
+        fall = (ex.ev["disturbance_nut_z0"] - settled_z) if settled_z is not None else 0.0
+        phase = ex.ev.get("disturbance_phase")
+        landing = np.asarray(ex.ev.get("drop_landing_xy_m", [np.nan, np.nan]))
+        from_pick = float(np.linalg.norm(landing - sc["nut_p0"][:2]))
+        from_bolt = float(np.linalg.norm(landing - SC.BOLT_AXIS))
+        crit["recovered_from_drop"] = {
+            "pass": bool(phase == "carry" and fall >= 0.015 and from_pick >= 0.025 and from_bolt <= 0.070 and repicked),
+            "phase": phase, "fall_to_table_mm": round(fall * 1000, 2), "repicked_s": ex.ev.get("repicked_s"),
+            "landing_xy_mm": (landing * 1000).round(2).tolist() if settled_z is not None else None,
+            "distance_from_pick_mm": round(from_pick * 1000, 2) if settled_z is not None else None,
+            "distance_from_bolt_mm": round(from_bolt * 1000, 2) if settled_z is not None else None,
+        }
+    elif ex.perturbation == "yaw":
+        retry = ex.ev.get("retry_s", float("inf"))
+        recovery_window = win(ex.ev.get("recovery_start_s", retry), retry)
+        table_peak = float(L["table"][recovery_window].max(initial=0.0))
+        crit["recovered_from_yaw_slip"] = {
+            "pass": bool(ex.peak_yaw_slip >= YAW_SLIP_DEG and retry < ts["thread"] and table_peak < 0.01),
+            "target_slip_deg": ex.ev.get("disturbance_target_deg"),
+            "peak_yaw_slip_in_pinch_deg": round(ex.peak_yaw_slip, 2),
+            "reseated_yaw_error_deg": ex.ev.get("reseated_yaw_error_deg"),
+            "table_contact_during_recovery_N": round(table_peak, 4),
+        }
     for k_, c_ in crit.items():
         qa.report["checks"][k_] = c_
 
@@ -931,5 +1343,11 @@ def finish_qa(rig, ex, sc, paths, log):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Thread a nut picked up from the table with an FR3 arm.")
+    parser.add_argument("--perturb-mm", type=float, default=0.0, help="lateral arm displacement during the first descent")
+    parser.add_argument("--perturbation", choices=ARM_PERTURBATIONS)
+    parser.add_argument("--perturb-deg", type=float, help="target yaw slip or wrist tilt in degrees")
+    parser.add_argument("--seed", type=int, default=0, help="seed for the disturbance direction and timing")
+    args = parser.parse_args()
     wp.init()
-    main()
+    main(perturb_mm=args.perturb_mm, perturbation=args.perturbation, perturb_deg=args.perturb_deg, seed=args.seed)

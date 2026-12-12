@@ -181,6 +181,9 @@ Run: python -m force_bench.tasks.nut_bolt
 
 from __future__ import annotations
 
+import argparse
+import os
+
 import numpy as np
 import trimesh
 import warp as wp
@@ -222,6 +225,17 @@ FLOOR_DESCENT = 0.0166   # m — absolute hand-z floor below the start pose
                          # (measured face-seat onset ~15.8 mm; 16.6 caps
                          # geometric penetration ~1.2 mm — pitfall 6.1)
 SEAT_OMEGA_SCALE = 0.5   # slow the twist once seated (gentler cam passage)
+
+AXIAL_BUMP_PROFILE = (0.5, 1.0, 1.0, 1.0, 0.5)
+# The normal axial lag is about 0.04 mm on the running thread. Leave room for
+# that lag and require two unloaded frames before restarting the twist.
+RECOVERY_ENTER_M = 0.00010
+RECOVERY_EXIT_M = 0.000075
+RECOVERY_ENTER_N = 2.5
+RECOVERY_EXIT_N = 1.5
+RECOVERY_PHASE_ENTER_M = 0.00010
+RECOVERY_PHASE_EXIT_M = 0.000065
+RECOVERY_Z_MAX = 0.00025
 
 SDF_RES = 512
 SDF_NB = 0.001
@@ -507,6 +521,76 @@ def smooth(x: np.ndarray, w: int = 5) -> np.ndarray:
     return np.convolve(x, k, mode="same")
 
 
+def axial_bumps(fps, seed, max_mm):
+    """Per-frame axial offsets and the two seeded bump descriptions."""
+    offsets = np.zeros(round((T_SETTLE + T_FASTEN + T_LOOSEN + T_END) * fps))
+    events = []
+    if max_mm == 0.0:
+        return offsets, events
+    rng = np.random.default_rng(seed)
+    for phase, start_s, stop_s in (("alignment", 0.20, 0.28),
+                                  ("threading", T_SETTLE + 2.0, T_SETTLE + 3.8)):
+        start = int(rng.integers(round(start_s * fps), round(stop_s * fps) + 1))
+        end = start + len(AXIAL_BUMP_PROFILE)
+        peak_mm = float(rng.choice((-1, 1)) * rng.uniform(0.75, 1.0) * max_mm)
+        offsets[start:end] = np.asarray(AXIAL_BUMP_PROFILE) * (peak_mm / 1000.0)
+        events.append({"phase": phase, "start_frame": start, "end_frame": end,
+                       "peak_offset_mm": peak_mm})
+    return offsets, events
+
+
+class AxialRecovery:
+    """Pause twist under axial load and resume once the measured grip unloads."""
+
+    def __init__(self):
+        self.active = False
+        self.unloaded_frames = 0
+        self.reference = None
+
+    @staticmethod
+    def unloaded(gap, force, phase_error):
+        return (abs(gap) <= RECOVERY_EXIT_M and force <= RECOVERY_EXIT_N
+                and abs(phase_error) <= RECOVERY_PHASE_EXIT_M)
+
+    def update(self, gap, force, phase, enabled):
+        # z - pitch * turns stays constant as the nut moves along the helix.
+        # A bump inside the thread backlash can shift it without a force spike.
+        if self.reference is None or not enabled:
+            self.reference = phase
+        error = phase - self.reference
+        if not enabled:
+            self.active = False
+            self.unloaded_frames = 0
+        elif (abs(gap) >= RECOVERY_ENTER_M or force >= RECOVERY_ENTER_N
+              or abs(error) >= RECOVERY_PHASE_ENTER_M):
+            self.active = True
+            self.unloaded_frames = 0
+        elif self.active:
+            self.unloaded_frames = self.unloaded_frames + 1 if self.unloaded(gap, force, error) else 0
+            self.active = self.unloaded_frames < 2
+        if not self.active:
+            self.reference += 0.1 * error
+        return float(np.clip(error, -RECOVERY_Z_MAX, RECOVERY_Z_MAX)) if self.active else 0.0
+
+
+def axial_recovery_check(samples, bumps, fps):
+    results = []
+    for bump in bumps:
+        start, end = bump["start_frame"], bump["end_frame"]
+        window = samples[start:end + round(0.5 * fps)]
+        after_release = [AxialRecovery.unloaded(gap, force, error)
+                         for gap, force, error, _ in window[end - start:]]
+        recovered = next((i for i, (before, after) in enumerate(zip(after_release, after_release[1:]), 1)
+                          if before and after), None)
+        results.append({**bump, "recovered": recovered is not None,
+                        "recovery_s": round(recovered / fps, 3) if recovered is not None else None,
+                        "peak_abs_grip_deflection_mm": round(1000 * max(abs(gap) for gap, _, _, _ in window), 3),
+                        "peak_abs_phase_error_mm": round(1000 * max(abs(error) for _, _, error, _ in window), 3),
+                        "peak_force_N": round(max(force for _, force, _, _ in window), 3),
+                        "paused_frames": sum(active for _, _, _, active in window)})
+    return {"pass": all(event["recovered"] for event in results), "events": results}
+
+
 class SpinRig(Rig):
     """Rig.run + a per-substep hook that ramps the hand's DRIVE TARGETS.
 
@@ -652,7 +736,47 @@ def privileged_info(rig):
     return state_vector(rig, ("nut", "hand"))
 
 
-def main(*, for_sac=False):
+def spindle_demo(rig, drive, nut, targets, seed, max_mm, events):
+    from force_bench.data.collection import physics_metadata, provenance
+    from force_bench.data.episode import EpisodeWriter
+
+    q = int(rig.model.joint_q_start.numpy()[drive])
+    qd = int(rig.model.joint_qd_start.numpy()[drive])
+    joint_names = ["hand_z", "hand_spin"]
+
+    def observation(state, force):
+        return np.concatenate((state.joint_q.numpy()[q:q + 2], state.joint_qd.numpy()[qd:qd + 2],
+                               state.body_q.numpy()[nut], [force]))
+
+    metadata = {
+        "task": rig.name, "seed": seed, "source": "scripted_expert",
+        "action_type": "joint_position_target", "action_dim": 2,
+        "action_names": joint_names, "action_units": ["m", "rad"], "action_indices": list(targets),
+        "observation_names": [f"joint_{kind}/{name}" for kind in ("position", "velocity") for name in joint_names]
+        + [f"body_pose/nut/{axis}" for axis in ("x", "y", "z", "qx", "qy", "qz", "qw")] + ["nut_contact_force_N"],
+        "observation_fields": [
+            {"name": "robot_joint_position", "start": 0, "stop": 2, "units": ["m", "rad"], "privileged": False},
+            {"name": "robot_joint_velocity", "start": 2, "stop": 4, "units": ["m/s", "rad/s"], "privileged": False},
+            {"name": "body_pose/nut", "start": 4, "stop": 11, "units": ["m"] * 3 + ["unitless"] * 4,
+             "frame": "world", "quaternion_order": "xyzw", "privileged": True},
+            {"name": "nut_contact_force", "start": 11, "stop": 12, "units": ["N"], "privileged": True},
+        ],
+        "task_body_labels": ["nut"], "fps": rig.fps, "dt": 1.0 / rig.fps,
+        "physics": physics_metadata(rig), "provenance": provenance(), "replay_compatible": False,
+        "replay_limitations": ["Spindle targets ramp within each frame. Applied targets include the external axial bump."],
+        "action_semantics": "Expert position target at frame end, before the external axial bump.",
+        "extra_action_fields": {"applied_action": "Actual frame-end target with the external axial bump (m, rad).",
+                                "recovery_active": "1 when the expert held twist to restore thread alignment.",
+                                "thread_phase_error_m": "Axial error relative to the tracked helix phase (m)."},
+        "perturbations": {"max_mm": max_mm, "events": events},
+    }
+    writer = EpisodeWriter(os.environ["TB_COLLECT_DIR"], metadata, observation(rig.s0, 0.0))
+    return writer, observation
+
+
+def main(*, for_sac=False, perturb_mm=0.0, seed=0):
+    if not np.isfinite(perturb_mm) or perturb_mm < 0 or seed < 0:
+        raise ValueError("perturb_mm must be finite and non-negative, and seed must be non-negative")
     rig = SpinRig("nut_bolt")
     rig.table(center_xy=(0.0, 0.0), half=0.15)
 
@@ -819,18 +943,30 @@ def main(*, for_sac=False):
             "fastened": False, "t_fastened": None}
     T_F0, T_F1 = T_SETTLE, T_SETTLE + T_FASTEN          # fasten window
     T_L0, T_L1 = T_F1, T_F1 + T_LOOSEN                  # loosen window
+    offsets, bumps = axial_bumps(rig.fps, seed, perturb_mm)
+    recovery = AxialRecovery()
+    recovery_samples = []
+    offset = offset_step = 0.0
+    demo = None
 
     # The expert writes the SPINDLE's joint targets; RigidSpindle applies
     # them.  Still integrated per SUBSTEP so the yaw ramps at 0.0065 rad
     # instead of stepping 0.105 rad once a frame.
     def substep(sim_dt):
+        nonlocal offset
+        offset += offset_step
         hand_cmd["yaw"] += hand_cmd["omega"] * sim_dt
         qt = rig.control.joint_target_q.numpy()
-        qt[tgt_z] = hand_cmd["z"] - float(hand_pos[2])
+        qt[tgt_z] = hand_cmd["z"] - float(hand_pos[2]) + offset
         qt[tgt_s] = hand_cmd["yaw"]
         rig.control.joint_target_q.assign(qt)
 
     def control(t):
+        nonlocal offset, offset_step
+        if bumps:
+            frame = round(t * rig.fps)
+            offset = offsets[max(0, frame - 1)]
+            offset_step = (offsets[frame] - offset) / rig.substeps
         bq = rig.s0.body_q.numpy()
         ny = nut_yaw(bq[ni])
         dz = bq[ni][2] - nut_pos[2]
@@ -845,6 +981,13 @@ def main(*, for_sac=False):
         # A HELIX-REFERENCED follow (pitfall 8.3's cure) was tried while the
         # driver was compliant and did not save it either -- see failure 6.
         z_base = float(hand_pos[2] + dz)
+        # Restore the nut's axial phase while withholding twist. Let the
+        # contact flank settle when fastening begins and preserve the seat servo.
+        axial_correction = 0.0
+        if bumps:
+            phase = dz - tele["nut_turns"] * LEAD
+            enabled = (0.12 <= t < T_F0 or T_F0 + 0.4 <= t < T_F1) and -dz < 0.012
+            axial_correction = recovery.update(float(bq[hi, 2]) - z_base, F_now, phase, enabled)
         if T_F0 < t < T_L0:
             # SEAT state machine.  The thread run-out is a CAM, not a hard
             # stop: unlatched, the nut hops 0.46 mm once per turn and spins
@@ -874,7 +1017,7 @@ def main(*, for_sac=False):
             seat["latched"] = False
             seat["press"] = max(seat["press"] - 3.0 * PRESS_RATE, 0.0)
             z_new = z_base - seat["press"]
-        z_new = max(z_new, float(hand_pos[2]) - FLOOR_DESCENT)
+        z_new = max(z_new - axial_correction, float(hand_pos[2]) - FLOOR_DESCENT)
         z_new = float(np.clip(z_new, hand_cmd["z"] - DZ_RATE_MAX,
                               hand_cmd["z"] + DZ_RATE_MAX))
         hand_cmd["vz"] = (z_new - hand_cmd["z"]) * rig.fps
@@ -882,7 +1025,7 @@ def main(*, for_sac=False):
         # phase direction: fasten all the way to the seat + tactile-stop
         # plateau, then loosen (release signature)
         if T_F0 < t < T_F1:
-            dirn = 0.0 if seat["fastened"] else SPIN_DIR
+            dirn = 0.0 if seat["fastened"] or recovery.active else SPIN_DIR
         elif T_L0 < t < T_L1:
             dirn = -SPIN_DIR
         else:
@@ -917,11 +1060,25 @@ def main(*, for_sac=False):
         # 37.4 mrad running — the predicted velocity lag kd/ke * omega =
         # 28/4000 * 6.283 = 44 mrad, i.e. 0.023 mm of axial phase against a
         # 0.23 mm thread clearance.
-        hy = hand_yaw(state.body_q.numpy()[hi])
+        bq = state.body_q.numpy()
+        hy = hand_yaw(bq[hi])
         drive_lead = hand_cmd["yaw"] - hy
         log.append((t, tele["nut_turns"], tele["drop_mm"], tele["lead_rad"],
                     F, tau_screw, tau_fric, seat["press"] * 1000.0,
                     drive_lead, hy / (2 * np.pi)))
+        phase_error = 0.0
+        if bumps:
+            gap = float(bq[hi, 2] - bq[ni, 2]) - float(hand_pos[2] - nut_pos[2])
+            phase = float(bq[ni, 2] - nut_pos[2]) - nut_yaw(bq[ni]) * LEAD / (2 * np.pi)
+            phase_error = phase - recovery.reference
+            recovery_samples.append((gap, F, phase_error, recovery.active))
+        if demo is not None:
+            writer, observation = demo
+            clean = [np.clip(hand_cmd["z"] - hand_pos[2], *Z_LIMITS), np.clip(hand_cmd["yaw"], *SPIN_LIMITS)]
+            applied = rig.control.joint_target_q.numpy()[tgt_z:tgt_s + 1]
+            writer.append(clean, observation(state, F), timestamp=t,
+                          extra={"applied_action": applied, "recovery_active": recovery.active,
+                                 "thread_phase_error_m": phase_error})
         return {
             "nut_turns": round(tele["nut_turns"], 3),
             "nut_drop_mm": round(tele["drop_mm"], 3),
@@ -944,8 +1101,13 @@ def main(*, for_sac=False):
                   PositionDrive(tgt_s, OMEGA, *SPIN_LIMITS))
         return Task(rig, privileged_info, goals, T_SETTLE + T_FASTEN + T_LOOSEN + T_END, drives)
 
+    if os.environ.get("TB_COLLECT_DIR"):
+        demo = spindle_demo(rig, j_drive, ni, (tgt_z, tgt_s),
+                            int(os.environ.get("TB_COLLECT_SEED", seed)), perturb_mm, bumps)
     rec = rig.run(T_SETTLE + T_FASTEN + T_LOOSEN + T_END, control, extra,
                   substep_cb=substep)
+    if demo is not None:
+        print(f"[collection] wrote {demo[0].finish()}")
     paths = rec.save("rollout",
                      force_keys=["nut_N", "nut_fric_N", "fasten_torque_mNm"])
     print("saved:", paths)
@@ -1088,6 +1250,10 @@ def main(*, for_sac=False):
         "note": "loosen: force falls off the plateau and the nut climbs",
     }
     qa.report["pass"] &= ok
+    if bumps:
+        check = axial_recovery_check(recovery_samples, bumps, rig.fps)
+        qa.report["checks"]["perturbation_recovery"] = check
+        qa.report["pass"] &= check["pass"]
 
     nut_world, nut_c0 = rig.meshes["nut"]
     nut_local = nut_world.copy()
@@ -1099,5 +1265,9 @@ def main(*, for_sac=False):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run the scripted nut_bolt expert.")
+    parser.add_argument("--perturb-mm", type=float, default=0.0, help="maximum axial spindle bump in mm")
+    parser.add_argument("--seed", type=int, default=0, help="seed for the axial bumps")
+    args = parser.parse_args()
     wp.init()
-    main()
+    main(perturb_mm=args.perturb_mm, seed=args.seed)
