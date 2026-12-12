@@ -87,6 +87,56 @@ MJ_NJMAX = int(os.environ.get("TB_MJ_NJMAX", str(4 * MJ_NCONMAX)))
 MJ_CONTACT_KE = float(os.environ.get("TB_MJ_KE", "1e7"))
 MJ_CONTACT_KD = float(os.environ.get("TB_MJ_KD", "1e4"))
 MJ_ARM_ARMATURE = float(os.environ.get("TB_MJ_ARMATURE", "0.1"))
+# THE CONTACT GAP IS A COST KNOB, NOT A FORCE KNOB.  Newton's
+# ModelBuilder.rigid_gap defaults to 0.1 m, and every shape built without an
+# explicit gap (the whole FR3, the table, the fixtures) inherited it: each
+# one reported contact candidates 100 mm out.  On card_pick that put every
+# 2 cm finger-pad box against all 50,640 holder triangles on each of 64
+# collides per frame -- 75% of the GPU time.  The gap only widens
+# DETECTION: MuJoCo activates a contact at includemargin = shape_margin (0
+# here), so a contact detected further out carries no force until the
+# surfaces meet.  What the gap must cover is how far two surfaces can close
+# between two collides: 10 mm is 0.6 m/s of closing speed for the tasks that
+# collide once per frame, and collision cost is flat from 2 to 10 mm (it is
+# the 100 mm shell that is expensive).  Shapes given an explicit gap
+# (rig.cfg, the gel pads) are unaffected.
+FAST_RIGID_GAP = 0.01
+# CUDA-GRAPH THE FRAME.  An eager frame is thousands of kernel launches, and
+# MuJoCo-Warp's solver loop (wp.capture_while) reads its convergence flag
+# back to the host on every iteration unless it runs inside a graph.
+# step_frame captures one graph per stepping configuration and replays it.
+#
+# BOTH ARE OPT-IN PER RIG NAME.  The rigs below were re-run with the 10 mm
+# gap and graphs against their 100 mm / eager outputs (2026-12-11): QA
+# verdicts, probe forces and GelSight fields all within run-to-run noise
+# (retrieve_card_from_deck bare and TB_GELSIGHT=1).  card_pick and
+# plug_insert_arm are the scenes retrieve_card_from_deck and plug_in_charger
+# derive from, under the names the SAC envs build them with; card_pick's
+# GelSight SAC path also replayed a demo graph vs eager within run-to-run
+# noise.  keychain_hang, nut_bolt_arm, slide_off_edge_card and wrench_nut_arm
+# ran their own scripted policies twice each way (forces within old-vs-old
+# noise; QA verdicts unchanged -- keychain_hang and wrench_nut_arm fail QA
+# under the old settings too).  tighten_nut_with_wrench_from_hook (also the
+# SAC hook env) gets only the gap: its solver wrapper runs Python between
+# substeps, so step_frame stays eager; seat/thread forces 1.76-1.91 N at
+# 10 and 30 mm vs 1.71-1.75 N at 0.1 m, QA passes in all runs.  Every other
+# rig keeps Newton's 0.1 m gap and
+# steps eagerly until it is validated the same way.
+# TB_RIGID_GAP=<metres> and TB_CUDA_GRAPH=0/1 override for any rig (A/B).
+FAST_CONTACT_RIGS = frozenset({
+    "card_pick",
+    "hang_keychain",
+    "keychain_hang",
+    "nut_bolt_arm",
+    "pick_up_object_on_platform",
+    "plug_in_charger",
+    "plug_insert_arm",
+    "retrieve_card_from_deck",
+    "slide_off_edge_card",
+    "thread_nut_onto_screw_from_table",
+    "tighten_nut_with_wrench_from_hook",
+    "wrench_nut_arm",
+})
 # IMPRATIO IS THE GRASP KNOB NOBODY MENTIONS.  MuJoCo solves friction and
 # normal constraints in the same system, and `impratio` is the ratio of
 # frictional to normal constraint impedance -- at its default of 1.0 the
@@ -347,7 +397,16 @@ class Rig:
         self.solver_options: dict = {}
         self.out_dir = OUTPUT_DIR / name
         self.builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
+        fast = name in FAST_CONTACT_RIGS
+        gap = os.environ.get("TB_RIGID_GAP")
+        if gap or fast:
+            self.builder.rigid_gap = float(gap) if gap else FAST_RIGID_GAP
+        graph = os.environ.get("TB_CUDA_GRAPH")
+        self.cuda_graph = (graph != "0") if graph else fast
         self.builder.add_ground_plane()
+        # step_frame's CUDA graphs, keyed by everything a graph binds
+        self._frame_graphs: dict = {}
+        self._graph_warm: set = set()
         self.meshes: dict[str, tuple[trimesh.Trimesh, np.ndarray]] = {}
         self.shapes: dict[str, list[int]] = {}
         self._joint_of: dict[str, int] = {}   # label -> joint id (1-dof parts)
@@ -711,9 +770,90 @@ class Rig:
         return self.collide_every_substep if override is None else override
 
     def step_frame(self, *, collide_every=1):
-        """Advance the current drive targets by one control frame."""
+        """Advance the current drive targets by one control frame.
+
+        Replays a CUDA graph of the frame when it can (see FAST_CONTACT_RIGS); the
+        first frame of every stepping configuration runs eagerly, the second
+        captures.  A graph binds the arrays it was captured with, so the
+        cache holds the solver, pipeline, contacts, control and both states
+        and is dropped when a task replaces any of them.  Steps eagerly
+        with a substep hook or a solver marked ``cuda_graph_safe = False``
+        (Python work between substeps), and after a failed capture.
+        """
         sim_dt = 1.0 / self.fps / self.substeps
         every_substep = self.effective_collide_every_substep()
+        key = self._frame_graph_key(every_substep, collide_every)
+        if key is None:
+            self._frame_kernels(every_substep, collide_every, sim_dt)
+            return
+        entry = self._frame_graphs.get(key)
+        if entry is None:
+            if key not in self._graph_warm:
+                # kernel compilation and first-use allocations happen eagerly
+                self._graph_warm.add(key)
+                self._frame_kernels(every_substep, collide_every, sim_dt)
+                return
+            entry = self._capture_frame(every_substep, collide_every, sim_dt)
+            self._frame_graphs[key] = entry
+        if entry is False:
+            self._frame_kernels(every_substep, collide_every, sim_dt)
+            return
+        graph, s0, s1 = entry
+        wp.capture_launch(graph)
+        self.s0, self.s1 = s0, s1
+
+    def _frame_graph_key(self, every_substep, collide_every):
+        # A graph replays kernels only: Python state a solver wrapper keeps
+        # between substeps (a torque servo, a ramp counter) would freeze at
+        # its capture-time value without any error.  Only the plain MuJoCo
+        # solver is trusted; a wrapper opts in with `cuda_graph_safe = True`.
+        safe = getattr(self.solver, "cuda_graph_safe", None)
+        if safe is None:
+            safe = isinstance(self.solver, newton.solvers.SolverMuJoCo)
+        if (not self.cuda_graph or not safe or self.substep_hook is not None
+                or not isinstance(self.pipeline, newton.CollisionPipeline)
+                or not self.model.device.is_cuda):
+            return None
+        binding = (self.solver, self.pipeline, self.contacts, self.control)
+        old = getattr(self, "_graph_binding", None)
+        if (old is None or any(a is not b for a, b in zip(old[0], binding))
+                or {id(self.s0), id(self.s1)} != {id(s) for s in old[1]}):
+            # holding the old objects until here keeps their ids from being reused
+            self._frame_graphs.clear()
+            self._graph_warm.clear()
+            self._graph_binding = (binding, (self.s0, self.s1))
+        return (bool(every_substep), int(collide_every), int(self.substeps), self.fps,
+                id(self.s0), id(self.s1))
+
+    def _capture_frame(self, every_substep, collide_every, sim_dt):
+        """Capture one frame; returns (graph, s0_after, s1_after) or False."""
+        import gc
+        start = (self.s0, self.s1)
+        # Newton 1.5 polls the hydroelastic overflow counter on the host every
+        # 120 collides; defer that one host poll past the capture (the GPU-side
+        # overflow checks stay active).  Same guard as GelSightRig._capture_graph.
+        hydro = getattr(getattr(self.pipeline, "narrow_phase", None), "hydroelastic_sdf", None)
+        poll = getattr(hydro, "_host_warning_poll_interval", None)
+        if poll is not None:
+            hydro._host_warning_poll_interval = max(
+                poll, hydro._launch_counter + self.substeps + 2)
+        gc_was_enabled = gc.isenabled()
+        gc.disable()   # a collected texture/array would be freed mid-capture
+        try:
+            with wp.ScopedDevice(self.model.device), wp.ScopedCapture() as cap:
+                self._frame_kernels(every_substep, collide_every, sim_dt)
+            return cap.graph, self.s0, self.s1
+        except Exception as error:  # noqa: BLE001 -- any host sync in the frame
+            print(f"[rig] CUDA graph capture failed, stepping eagerly: {type(error).__name__}: {error}")
+            return False
+        finally:
+            self.s0, self.s1 = start
+            if gc_was_enabled:
+                gc.enable()
+            if poll is not None:
+                hydro._host_warning_poll_interval = poll
+
+    def _frame_kernels(self, every_substep, collide_every, sim_dt):
         if not every_substep:
             self.s0.clear_forces()
             self.pipeline.collide(self.s0, self.contacts)
