@@ -115,7 +115,6 @@ import newton
 from force_bench.assets import make_newton_mesh, set_body_mass
 from force_bench.geometry import world_T
 from force_bench.rig import make_solver
-from force_bench.recorder import RolloutRecorder
 from force_bench.tasks.screwdriver import DriveContacts
 from force_bench.tasks.nut_bolt_arm import YawTrack
 from force_bench.tasks.wrench_nut_arm import measure_jaw, hex_flat_phase
@@ -283,6 +282,10 @@ class NutSeat:
     def __init__(self, solver, body, dof, sim_dt):
         self._solver = solver
         self.body, self.dof, self.dt = body, dof, sim_dt
+        self.release_deg = None      # loosen: release once backed off this far
+        self.clear_tracking()
+
+    def clear_tracking(self):
         self.tau_b = 0.0
         self.anchor = 0.0
         self.prev = None
@@ -292,7 +295,6 @@ class NutSeat:
         self.tau = 0.0
         self.peak = 0.0
         self.released_at = None
-        self.release_deg = None      # loosen: release once backed off this far
         self.probe_dir = 0
         self.probe_ref = 0.0
         self.tau_probe = 0.0
@@ -1077,9 +1079,7 @@ class Expert:
 
 
 # ═════════════════════════════════════════════════════════════════════════
-def run(mode: Mode):
-    stop_phase = os.environ.get("WH_STOP_PHASE", "")
-    stop_t = _env("WH_STOP_T", 0.0)
+def build_scene(mode: Mode, *, record: bool):
     rig = appendix_rig(mode.name)
     rig.collide_every_substep = True
     rig.solver_options["impratio"] = IMPRATIO
@@ -1108,12 +1108,10 @@ def run(mode: Mode):
     cam2_t = np.array([NUT_AXIS[0] - 0.012, NUT_AXIS[1], BLOCK_TOP + 0.006])
     cam2_p = cam2_t + np.array([_env("WH_CAM2_OX", 0.16), _env("WH_CAM2_OY", -0.20),
                                 _env("WH_CAM2_OZ", 0.13)])
-    rig.finalize(probes=["wrench"], cam_pos=cam_p, cam_target=cam_t)
-    fov = _env("WH_CAM_FOV", 40.0)
-    if rig.rec is not None:
-        rig.rec = RolloutRecorder(rig.model, rig.out_dir, cam_pos=cam_p, cam_target=cam_t,
-                                  fps=rig.fps, fov_deg=fov, cam2_pos=cam2_p,
-                                  cam2_target=cam2_t)
+    rig.finalize(probes=["wrench"], cam_pos=cam_p, cam_target=cam_t,
+                 cam2_pos=cam2_p, cam2_target=cam2_t, record=False)
+    if record:
+        rig.rec = rig.make_recorder(rig.out_dir, fov_deg=_env("WH_CAM_FOV", 40.0))
     rig.solver = make_solver(rig.model, iterations=20)
     m = rig.model
     rig.probes["padL"] = PairProbe(m, "fr3/fr3_leftfinger", ["wrench_shape"])
@@ -1144,7 +1142,13 @@ def run(mode: Mode):
         seat.engage(LOOSE_PRELOAD)
         seat.release_deg = LOOSE_FREE_DEG
     rig.solver = seat
+    return rig, wg, h, seat, jaw_tq
 
+def run(mode: Mode):
+    stop_phase = os.environ.get("WH_STOP_PHASE", "")
+    stop_t = _env("WH_STOP_T", 0.0)
+    rig, wg, h, seat, jaw_tq = build_scene(mode, record=True)
+    pl = wg.plate
     ex = Expert(rig, mode, wg, h, seat)
     if not mode.tighten:
         ex.loosen["start_yaw"] = 0.0

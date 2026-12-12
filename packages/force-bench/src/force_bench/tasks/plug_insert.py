@@ -27,13 +27,10 @@ import warp as wp
 import newton
 JD = newton.ModelBuilder.JointDofConfig
 
-from force_bench.rig import make_solver
-
-from force_bench.probes import ForceProbe
-from force_bench.paths import OUTPUT_DIR
+from force_bench.rig import Rig
 from force_bench.qa import RolloutQA
-from force_bench.recorder import RolloutRecorder
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
+from force_bench.sac_experts.task import PositionDrive, Task, state_vector, travel_goals
 
 # spring replacement (assets/manifest.yaml: charging_block_outlet)
 PAD_KE = 8000.0
@@ -132,8 +129,17 @@ def find_prongs(plug: trimesh.Trimesh) -> dict:
     return {"dir": prong_dir, "len": prong_len, "tip_x": tip_x, "prongs": prong_centers}
 
 
-def main():
-    out_dir = OUTPUT_DIR / "plug_insert"
+def privileged_info(rig):
+    """Read the plug and retention pads' poses, twists, and joint coordinates."""
+    return state_vector(rig, ("plug", "pad_wide", "pad_narrow"))
+
+
+def main(*, for_sac=False):
+    rig = Rig("plug_insert")
+    rig.fps = FPS
+    rig.substeps = SUBSTEPS
+    rig.collide_every_substep = True
+    out_dir = rig.out_dir
 
     shell_tm = load_tm("charging_block_outlet", "shell_1_body1")
     plug_tm = load_tm("charging_block_outlet", "charging_block_3_1_body1")
@@ -202,8 +208,7 @@ def main():
     shell_mesh, shell_c = make_newton_mesh(shell_tm, sdf=True, sdf_resolution=320)
     plug_mesh, plug_c = make_newton_mesh(plug_posed, sdf=True, sdf_resolution=320)
 
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    builder.add_ground_plane()
+    builder = rig.builder
     pla = newton.ModelBuilder.ShapeConfig(mu=MU, density=1240.0, **CFG)
 
     # visible table slab (the infinite ground plane doesn't render in the
@@ -315,32 +320,20 @@ def main():
     builder.joint_effort_limit[builder.joint_qd_start[rail]] = RAIL_F_MAX
     set_body_mass(builder, plug_body, 0.06)
 
-    model = builder.finalize()
-    solver = make_solver(model, iterations=10)
-    s0, s1 = model.state(), model.state()
-    control = model.control()
-
-    plug_probe = ForceProbe(model, sensing_body="plug")
-    padw_probe = ForceProbe(model, sensing_body="pad_wide")
-    padn_probe = ForceProbe(model, sensing_body="pad_narrow")
-
-    # rigid_contact_max must cover the solver's nconmax or SolverMuJoCo
-    # refuses to run ("naconmax (8000) exceeds rigid_contact_max (1000)").
-    # These standalone rollouts build their own pipeline instead of going
-    # through task_rig, which is why they alone crashed under MuJoCo.
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=20000,
-                                        reduce_contacts=True,
-                                        broad_phase="sap")
-    contacts = pipeline.contacts()
-    newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
-
-    center = np.array(shell_c)
-    rec = RolloutRecorder(
-        model, out_dir,
+    center = np.asarray(shell_c)
+    rig.finalize(
+        probes=["plug", "pad_wide", "pad_narrow"],
         cam_pos=center + np.array([0.16, -0.20, 0.15]),
         cam_target=center + np.array([0.0, 0.0, 0.03]),
-        fps=FPS,
+        record=not for_sac,
     )
+    s0, s1 = rig.s0, rig.s1
+    solver, control = rig.solver, rig.control
+    pipeline, contacts = rig.pipeline, rig.contacts
+    plug_probe = rig.probes["plug"]
+    padw_probe = rig.probes["pad_wide"]
+    padn_probe = rig.probes["pad_narrow"]
+    rec = rig.rec
 
     frame_dt = 1.0 / FPS
     sim_dt = frame_dt / SUBSTEPS
@@ -362,7 +355,16 @@ def main():
     n_frames = int(total_t * FPS)
     # the d6 mount contributes SIX dofs; the insertion axis is its third
     # linear one, so the index is no longer "the dof after the pads"
-    rail_dof = 2 + 2   # pads = dofs 0,1; d6 linear x,y,z -> z is dof 4
+    rail_dof = builder.joint_qd_start[rail] + 2
+    if for_sac:
+        def depth(state):
+            return float(state.joint_q.numpy()[rail_dof])
+
+        goals = travel_goals(depth, 0.0, seat_depth, return_to=0.0, hold_frames=round(t_hold * FPS))
+        drive = PositionDrive(rail_dof, INSERT_SPEED, -0.01, APPROACH + DEPTH, feedforward_index=rail_dof)
+        # Exploration needs time to find the seat, hold it, and back out.
+        return Task(rig, privileged_info, goals, 2.0 * total_t, (drive,))
+
     states = {"a": s0, "b": s1}
     sim_time = 0.0
     max_insert, max_extract = 0.0, 0.0

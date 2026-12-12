@@ -187,6 +187,7 @@ import warp as wp
 
 import newton
 
+from force_bench.sac_experts.task import PositionDrive, Task, state_vector, travel_goals
 from force_bench.rig import make_solver, Rig, JD
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 
@@ -646,7 +647,12 @@ class RigidSpindle:
         self._solver.step(state_in, state_out, control, contacts, dt)
 
 
-def main():
+def privileged_info(rig):
+    """Read spindle and nut poses, twists, and joint coordinates from the current simulator state."""
+    return state_vector(rig, ("nut", "hand"))
+
+
+def main(*, for_sac=False):
     rig = SpinRig("nut_bolt")
     rig.table(center_xy=(0.0, 0.0), half=0.15)
 
@@ -754,7 +760,7 @@ def main():
     cam_c = np.array([0.0, 0.0, 0.018])
     rig.finalize(probes=["nut"],
                  cam_pos=cam_c + np.array([0.055, -0.085, 0.045]),
-                 cam_target=cam_c)
+                 cam_target=cam_c, record=not for_sac)
     # PITFALL 5.3: arm the SAFE / task-correct setting at BUILD time, because
     # the acceptance gate replaces the control callback entirely.  These
     # threads are resolved per SUBSTEP; a gated run on the once-per-frame
@@ -925,6 +931,18 @@ def main():
             "thread_fric_torque_mNm": round(tau_fric, 3),
             "seat_press_mm": round(seat["press"] * 1000.0, 3),
         }
+
+
+    if for_sac:
+        def nut_height(state):
+            return float(state.body_q.numpy()[ni, 2])
+
+        seated = MATE_ZC - 0.015
+        goals = travel_goals(nut_height, MATE_ZC, seated, return_to=seated + 0.003,
+                             hold_frames=rig.fps // 4)
+        drives = (PositionDrive(tgt_z, DZ_RATE_MAX * rig.fps, *Z_LIMITS),
+                  PositionDrive(tgt_s, OMEGA, *SPIN_LIMITS))
+        return Task(rig, privileged_info, goals, T_SETTLE + T_FASTEN + T_LOOSEN + T_END, drives)
 
     rec = rig.run(T_SETTLE + T_FASTEN + T_LOOSEN + T_END, control, extra,
                   substep_cb=substep)

@@ -233,6 +233,7 @@ class RolloutRecorder:
         fov_deg: float = 40.0,
         cam2_pos=None,
         cam2_target=None,
+        video_only: bool = False,
     ):
         from newton.sensors import SensorTiledCamera
 
@@ -240,6 +241,7 @@ class RolloutRecorder:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.fps = fps
+        self.video_only = video_only
         # TB_RENDER_FAST=1 renders draft frames (iteration loops); the
         # published rollouts are rendered at the defaults.
         if os.environ.get("TB_RENDER_FAST") == "1":
@@ -268,7 +270,7 @@ class RolloutRecorder:
         # guaranteed to still frame whatever the task pointed the camera at.
         # A task can override it explicitly; TB_CAM2_AZ / TB_CAM2_LIFT tune
         # the derived one, and TB_MULTIVIEW=0 turns the whole thing off.
-        self.multiview = os.environ.get("TB_MULTIVIEW", "1") != "0"
+        self.multiview = not video_only and os.environ.get("TB_MULTIVIEW", "1") != "0"
         if cam2_pos is None and self.multiview:
             cam2_pos = orbit_camera(
                 cam_pos, cam2_target if cam2_target is not None else cam_target,
@@ -393,6 +395,8 @@ class RolloutRecorder:
         wp.copy(self._img_host, self.out_img)
         img = self._img_host.numpy()
         self._video_writer().append_data(img)
+        if self.video_only:
+            return
         # frames[] stays the PRIMARY view only: contact sheets and every other
         # downstream reader expect a single-view frame.
         self.frames.append(img)
@@ -413,11 +417,8 @@ class RolloutRecorder:
         if forces:
             self.force_rows.append({"t": sim_time, **forces})
 
-    def save(self, name: str, force_keys: list[str] | None = None) -> dict:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
+    def save_video(self, name: str) -> dict:
+        """Close the encoder and publish the captured MP4 files."""
         paths = {}
         mp4 = self.out_dir / f"{name}.mp4"
         if self._writer is not None:
@@ -432,7 +433,14 @@ class RolloutRecorder:
             mv = self.out_dir / f"{name}_multiview.mp4"
             os.replace(self._stream_mv_path, mv)
             paths["video_multiview"] = str(mv)
+        return paths
 
+    def save(self, name: str, force_keys: list[str] | None = None) -> dict:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        paths = self.save_video(name)
         npz = self.out_dir / f"{name}_states.npz"
         np.savez_compressed(
             npz,

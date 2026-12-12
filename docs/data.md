@@ -1,8 +1,10 @@
 # Recording demonstrations
 
-Demonstrations come from two sources and are stored in one format.
+Demonstrations are stored in one format.
 
 - **Scripted policies.** `force-bench collect` runs a task's scripted policy and stores every control step.
+- **Privileged SAC policies.** `force-bench collect-sac` replays a trained actor in the matching FR3 scene and
+  stores the commands sent to the robot.
 - **Teleoperation.** `force-bench teleop-ui --collect-dir <dir>` stores what a person does with a keyboard,
   gamepad or SpaceMouse ([teleoperation.md](teleoperation.md#recording)).
 
@@ -39,6 +41,36 @@ only slightly. They are reference demonstrations, not a diverse dataset. For var
 constants in its modules ([getting_started.md](getting_started.md#change-a-physical-parameter)); `force-bench collect`
 runs the modules as installed.
 
+## Collect from a privileged SAC policy
+
+For the wrench-from-hook task, use a successful scripted episode from
+`outputs/datasets/tighten_nut_with_wrench_from_hook` as the reference for residual SAC.
+The actor learns corrections to the reference joint targets from measured robot and
+object state. The checkpoint embeds the reference targets, so collection can use it
+directly.
+
+```bash
+force-bench train-sac tighten_nut_with_wrench_from_hook \
+    --reference-demo <successful-episode-directory> --wandb --video-every 10
+force-bench collect-sac \
+    --checkpoint outputs/privileged_sac_datasets/tighten_nut_with_wrench_from_hook/policy.pt \
+    --episodes 5 --output outputs/datasets/tighten_nut_with_wrench_from_hook_sac
+force-bench dataset outputs/datasets/tighten_nut_with_wrench_from_hook_sac --success-only
+```
+
+SAC episodes store the applied seven arm and two finger position targets in
+`actions`, and the measured simulator state in `observations`. Use the
+`observation_fields` metadata to select the inputs available to the student
+policy. RGB is in `artifacts/rollout.mp4`; frame `i` matches observation `i`,
+including the initial frame and the final observation. GelSight pressure is
+included when the checkpoint's scene uses those sensors.
+
+The collector accepts successful episodes by default and records the SAC task
+outcome and checkpoint provenance in `metadata.json`. `--stochastic` samples
+actions and observation noise; `--no-video` exports the numeric dataset alone.
+W&B logs evaluation metrics on the configured episode interval and uploads a
+video when the evaluated policy completes the task.
+
 ## Episode format
 
 `episode.npz`, with `T` control steps at the task's frame rate (60 Hz):
@@ -50,7 +82,7 @@ runs the modules as installed.
 | `action_target_velocity` | `(T, 9)` | joint target velocities sent with the targets (usually zero) |
 | `action_feedforward` | `(T, 9)` | feed-forward joint torques / finger forces sent with the targets (usually zero) |
 | `timestamps` | `(T+1,)` | simulation time of each observation, seconds |
-| `rewards`, `terminated`, `truncated` | `(T,)` | placeholders for RL tooling: rewards are zero, episodes end by truncation |
+| `rewards`, `terminated`, `truncated` | `(T,)` | SAC episodes store progress rewards and task termination; scripted and teleoperation episodes use placeholder rewards and a final truncation |
 | `contact_forces` | `(T, 5)` | teleoperation episodes only: contact force magnitudes after each step (left pad, right pad, rest of the robot, manipulated object, mechanism pair), N |
 | `tactile` | `(T+1, 2, S, S)` | with GelSight pads only: the pressure field of the left and right pad, area-averaged to `S × S` (16 by default), Pa |
 | `tactile_valid` | `(T+1, 2)` | with GelSight pads only: whether that pad had a measurement at that step |
@@ -59,7 +91,7 @@ runs the modules as installed.
 
 - `observation_names`, `observation_fields` and `action_names`: the meaning and unit of every column (object
   poses are flagged `privileged`, since a real robot would have to estimate them);
-- `task`, `seed`, `source` (`scripted_expert` or `teleoperation`), `fps`;
+- `task`, `seed`, `source` (`scripted_expert`, `privileged_sac` or `teleoperation`), `fps`;
 - `outcome`: `status` (`passed`, `failed` or `unvalidated`), `success`, and where the verdict came from;
 - `physics`: the solver, substeps, solver options and the explicit simulation settings in effect;
 - `provenance`: package versions, the git commit and whether the working tree was modified, and SHA-256
@@ -85,9 +117,8 @@ episode fails validation.
 
 ## What is not recorded
 
-- Rendered camera images are not stored per step; the episode keeps the rollout video under `artifacts/`
-  (scripted) and the object poses, from which any view can be re-rendered.
-- Rewards are not defined; the verdict is a per-episode outcome, not a per-step signal.
+- RGB is stored as video under `artifacts/` for scripted demonstrations and SAC collections with video enabled.
+- Scripted and teleoperation episodes store the verdict as a per-episode outcome.
 - Replaying an episode's actions open-loop does not in general reproduce it exactly: some scripted policies also
   act on the scene beyond the recorded joint targets (for example the test torque the door tasks apply at the hinge),
   and GPU contact ordering is not deterministic. The metadata says so (`replay_compatible: false`).

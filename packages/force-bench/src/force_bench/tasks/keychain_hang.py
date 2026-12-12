@@ -208,6 +208,7 @@ from force_bench.probes import ForceProbe
 # hanging past the bench edge, and the FOV question is measured, not
 # assumed (CoP lands mid-pad: the tube sits 4.7-7.2 mm inside the pad).
 import force_bench.tactile.task as GS
+from force_bench.sac_experts.task import Goal, Task, fr3_drives, state_vector
 from force_bench.rig import make_solver, JD, Rig
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 
@@ -587,7 +588,12 @@ class PairProbe:
         return rec
 
 
-def main():
+def privileged_info(rig):
+    """Read Franka joints and the ring and keys' poses and twists from the current simulator state."""
+    return state_vector(rig, ("ring", "key_a", "key_b"), robot=True)
+
+
+def main(*, for_sac=False):
     rig = GS.make_rig("keychain_hang")
     rig.substeps = 24
     # README pitfall 5.3: arm the SAFE collision cadence at BUILD time so
@@ -802,7 +808,7 @@ def main():
     rig.finalize(probes=["ring", "key_a", "key_b",
                          "fr3/fr3_leftfinger", "fr3/fr3_rightfinger"],
                  cam_pos=cam_t + np.array([0.30, -0.10, 0.16]),
-                 cam_target=cam_t)
+                 cam_target=cam_t, record=not for_sac)
     # PAIR-RESOLVED pad forces (README pitfall 6.6).  The whole-body finger
     # probes stay in the CSV as fingertip TOTALS (they are what shows a
     # knuckle grinding the wall), but every control law and every QA gate
@@ -1204,6 +1210,32 @@ def main():
             "key_a_rel_deg": round(key_ring_angle(bq, "key_a"), 1),
             "key_b_rel_deg": round(key_ring_angle(bq, "key_b"), 1),
         }
+
+
+    if for_sac:
+        above_hook = np.r_[THREAD_XY, THREAD_Z]
+        approach_distance = np.linalg.norm(rig.s0.body_q.numpy()[ri, :3] - above_hook)
+
+        def approach(state):
+            distance = np.linalg.norm(state.body_q.numpy()[ri, :3] - above_hook)
+            return 1.0 + (0.012 - distance) / approach_distance
+
+        def hanging(state):
+            ring = state.body_q.numpy()[ri]
+            offset, x, _ = peg_link(ring)
+            linked = offset < R_ID - 0.001 and PEG_X0 <= x <= PEG_X1
+            if not linked:
+                return 0.5 - np.linalg.norm(ring[:3] - above_hook) / approach_distance
+            opening = float(state.joint_q.numpy()[7:9].min() / FINGER_OPEN)
+            still = 2.0 - np.linalg.norm(state.body_qd.numpy()[ri, :3]) / 0.03
+            rod_probe.sensor.update(state, rig.contacts)
+            board_probe.sensor.update(state, rig.contacts)
+            support = sum(np.linalg.norm(probe.sensor.total_force.numpy()[0])
+                          for probe in (rod_probe, board_probe))
+            return min(opening, still, support / (0.8 * W_TOTAL))
+
+        goals = (Goal(approach), Goal(hanging, rig.fps // 2))
+        return Task(rig, privileged_info, goals, T_END, fr3_drives(rig))
 
     rec = rig.run(T_END, control, extra)
     paths = rec.save("rollout",

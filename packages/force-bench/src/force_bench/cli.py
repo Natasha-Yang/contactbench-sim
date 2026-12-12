@@ -23,7 +23,9 @@ Teleoperation and data:
     force-bench gate <tasks> [--repeat N]  adversarial teleop acceptance gate (docs/teleop_guard.md)
     force-bench guard-selftest             the teleop guard's self-test
     force-bench collect [...]              record scripted rollouts as aligned demonstrations
+    force-bench collect-sac [...]          record FR3 demonstrations from a SAC checkpoint
     force-bench dataset [...]              inspect recorded episodes
+    force-bench train-sac <task> [args]    train a policy from privileged simulator state
 
 Tactile: ``TB_GELSIGHT=1`` mounts simulated GelSight Mini pads on the tasks that support them (``force-bench list``
 marks them; docs/tactile.md).  ``TB_OUT_ROOT`` redirects every artefact; ``TB_LOOK=studio`` switches the kit
@@ -289,7 +291,9 @@ def main(argv: list[str] | None = None) -> None:
         "teleop-ui": ("force_bench.teleop.app", True),
         "guard-selftest": ("force_bench.teleop.guard", False),
         "collect": ("force_bench.data.collect", True),
+        "collect-sac": ("force_bench.sac_experts.collect", True),
         "dataset": ("force_bench.data.inspect", True),
+        "train-sac": ("force_bench.sac_experts.train_sac", True),
     }
     if cmd not in table:
         raise SystemExit(f"force-bench: unknown command {cmd!r}; one of list, info, variations, embodiments, run, "

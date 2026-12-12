@@ -151,6 +151,7 @@ import warp as wp
 
 import newton
 
+from force_bench.sac_experts.task import PositionDrive, Task, VelocityDrive, state_vector, travel_goals
 from force_bench.rig import make_solver, Rig, JD
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 
@@ -486,7 +487,7 @@ class DriveContacts:
         return rec
 
 
-def build_scene(rig: Rig) -> dict:
+def build_scene(rig: Rig, *, record=True) -> dict:
     """Assemble the scene.  Split out of main() so the probe scripts can
     drive the identical rig without importing a copy of it."""
     b = rig.builder
@@ -742,7 +743,7 @@ def build_scene(rig: Rig) -> dict:
     head_c = np.array([AXIS_XY[0], AXIS_XY[1], HEAD_TOP_Z])
     rig.finalize(probes=["screw", "driver"],
                  cam_pos=head_c + np.array([0.11, -0.16, 0.10]),
-                 cam_target=head_c + np.array([0.0, 0.0, 0.03]))
+                 cam_target=head_c + np.array([0.0, 0.0, 0.03]), record=record)
     # contact convergence at the tight drive-recess interface (the ethernet
     # 10 -> 20 finding, also applied in task_nut_bolt/_arm): the penetration
     # audit measured 0.84 mm of driver-tip-into-recess overlap under the
@@ -763,9 +764,14 @@ def build_scene(rig: Rig) -> dict:
             "scr_tm": scr_tm, "scr_c": np.asarray(scr_c)}
 
 
-def main():
+def privileged_info(rig):
+    """Read screw, driver and hand poses, twists, and joint coordinates from the current simulator state."""
+    return state_vector(rig, ("screw", "driver", "hand"))
+
+
+def main(*, for_sac=False):
     rig = Rig("screwdriver")
-    h = build_scene(rig)
+    h = build_scene(rig, record=not for_sac)
     drv_pos = h["drv_pos"]
     si = rig.body_index("screw")
     di = rig.body_index("driver")
@@ -834,6 +840,21 @@ def main():
                 "grip_windup_deg": round(np.degrees(ha - da), 3)}
 
     duration = T_SETTLE + T_FWD + T_PAUSE + T_REV + T_END
+
+    if for_sac:
+        starts = rig.model.joint_q_start.numpy()
+        screw_coord = int(starts[rig._joint_of["screw_joint"]])
+        target_starts = rig.model.joint_target_q_start.numpy()
+        pos_idx = int(target_starts[rig._joint_of["hand_z"]])
+        vel_idx = int(rig.model.joint_qd_start.numpy()[rig._joint_of["hand_spin"]])
+
+        def screw_angle(state):
+            return float(state.joint_q.numpy()[screw_coord])
+
+        goals = travel_goals(screw_angle, 0.0, np.pi / 3, return_to=np.pi / 6)
+        return Task(rig, privileged_info, goals, duration,
+                    (PositionDrive(pos_idx, 0.02, *MJ_HAND_Z_LIMITS),), (VelocityDrive(vel_idx, OMEGA),))
+
     rec = rig.run(duration, control, extra)
     paths = rec.save("rollout", force_keys=["screw_N", "screw_fric_N",
                                             "drive_torque_mNm",

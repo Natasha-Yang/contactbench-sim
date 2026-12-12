@@ -418,6 +418,13 @@ class GelSightRig(Rig):
             forces[f"{pad}_N"] = round(frame.total_normal_force_n, 4)
             forces[f"{pad}_law_N"] = round(frame.pressure_law_force_n, 4)
 
+    def step_frame(self):
+        """Step a closed-loop policy frame and expose the newest pressure fields."""
+        super().step_frame(collide_every=self._collide_every)
+        self._sample_gels(self.s0, 1.0 / self.fps, {}, self._gel_solver_forces(self.s0))
+        for frames in self.tactile_frames.values():
+            del frames[:-1]
+
     # ── run loop: forked from Rig.run (task_rig.py, pinned 2026-08-20) ──
     # One insertion: gel sensors sample straight off the frame-start
     # collide().  Everything else matches the parent implementation so the

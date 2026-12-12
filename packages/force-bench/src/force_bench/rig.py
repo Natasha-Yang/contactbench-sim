@@ -675,12 +675,16 @@ class Rig:
             broad_phase="sap")
         self.contacts = self.pipeline.contacts()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.s0)
-        self.rec = RolloutRecorder(self.model, self.out_dir,
-                                   cam_pos=cam_pos, cam_target=cam_target,
-                                   cam2_pos=cam2_pos, cam2_target=cam2_target,
-                                   fps=self.fps) if record else None
+        self._recording_camera = dict(cam_pos=cam_pos, cam_target=cam_target,
+                                      cam2_pos=cam2_pos, cam2_target=cam2_target)
+        self.rec = self.make_recorder(self.out_dir) if record else None
         self.labels = list(self.model.body_label)
         return self.model
+
+    def make_recorder(self, output, **options):
+        """Create a recorder for the finalized scene's cameras."""
+        settings = {**self._recording_camera, "fps": self.fps, **options}
+        return RolloutRecorder(self.model, output, **settings)
 
     def body_index(self, label):
         return self.labels.index(label)
@@ -706,14 +710,29 @@ class Rig:
         override = getattr(self, "collide_substep_override", None)
         return self.collide_every_substep if override is None else override
 
+    def step_frame(self, *, collide_every=1):
+        """Advance the current drive targets by one control frame."""
+        sim_dt = 1.0 / self.fps / self.substeps
+        every_substep = self.effective_collide_every_substep()
+        if not every_substep:
+            self.s0.clear_forces()
+            self.pipeline.collide(self.s0, self.contacts)
+        for substep in range(self.substeps):
+            if every_substep and substep % collide_every == 0:
+                self.s0.clear_forces()
+                self.pipeline.collide(self.s0, self.contacts)
+            self.solver.step(self.s0, self.s1, self.control, self.contacts, sim_dt)
+            self.s0, self.s1 = self.s1, self.s0
+            if self.substep_hook is not None:
+                self.substep_hook()
+        self.solver.update_contacts(self.contacts, self.s0)
+
     def run(self, duration, control_cb, extra_forces_cb=None, print_every=20):
         newton.use_coord_layout_targets = True
         frame_dt = 1.0 / self.fps
-        sim_dt = frame_dt / self.substeps
         n = int(duration * self.fps)
         t = 0.0
         collection = None
-        substep_hook = getattr(self, "substep_hook", None)
         if os.environ.get("TB_COLLECT_DIR"):
             from force_bench.data.collection import collector_from_env
             collection = collector_from_env(self)
@@ -735,21 +754,8 @@ class Rig:
                 # which is what makes friction-only fingertip grasping work.
                 # Set collide_every_substep=True for scenes with fast free-flight
                 # contact where missing new contacts mid-frame matters more.
-                every_substep = self.effective_collide_every_substep()
-                if not every_substep:
-                    self.s0.clear_forces()
-                    self.pipeline.collide(self.s0, self.contacts)
-                for _ in range(self.substeps):
-                    if every_substep:
-                        self.s0.clear_forces()
-                        self.pipeline.collide(self.s0, self.contacts)
-                    self.solver.step(self.s0, self.s1, self.control,
-                                     self.contacts, sim_dt)
-                    self.s0, self.s1 = self.s1, self.s0
-                    if substep_hook is not None:
-                        substep_hook()
+                self.step_frame()
                 t += frame_dt
-                self.solver.update_contacts(self.contacts, self.s0)
                 forces = {}
                 for pname, probe in self.probes.items():
                     r = probe.sample(self.contacts, self.s0, t)

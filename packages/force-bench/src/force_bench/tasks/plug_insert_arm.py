@@ -174,6 +174,7 @@ import newton
 
 from force_bench.robot.franka import down_grasp_quat
 from force_bench.tasks.plug_insert import find_slots, find_prongs
+from force_bench.sac_experts.task import Task, fr3_drives, state_vector
 from force_bench.rig import make_solver, Rig, JD
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 
@@ -778,7 +779,12 @@ def measure_seat(plug_posed: trimesh.Trimesh, shell_tm: trimesh.Trimesh) -> dict
     }
 
 
-def main():
+def privileged_info(rig):
+    """Read Franka joints and the plug and retention pads' poses and twists from the current simulator state."""
+    return state_vector(rig, ("plug", "pad_wide", "pad_narrow"), robot=True)
+
+
+def main(*, for_sac=False):
     rig = Rig("plug_insert_arm")
 
     # ── geometry: pose the plug over the outlet, measure the true seat ──
@@ -967,7 +973,7 @@ def main():
         probes=["plug", "pad_wide", "pad_narrow",
                 "fr3/fr3_leftfinger", "fr3/fr3_rightfinger"],
         cam_pos=center + np.array([0.17, -0.26, 0.17]),
-        cam_target=center + np.array([0.0, 0.0, 0.05]))
+        cam_target=center + np.array([0.0, 0.0, 0.05]), record=not for_sac)
     # per-task contact-convergence budget (task_rig default 10 iterations /
     # 16 substeps starves the tight blade/slot + plateau/face contacts —
     # see header).  Rebuilding the solver here keeps shared files untouched.
@@ -1291,6 +1297,21 @@ def main():
         }
 
     duration = T_SETTLE + T_INS_MAX + T_HOLD + T_PRECRUSH + T_EXT_MAX + T_END
+
+    if for_sac:
+        from force_bench.sac_experts.plug_insert import PlugInsertion
+
+        footprints, tip_z = prong_footprints(plug_posed)
+        insertion = PlugInsertion(
+            rig, plug_c, footprints[:2], slots, tip_z=tip_z, plateau_z=seat["z_plateau"],
+            face_z=face_z, extract_height=APPROACH - EXTRACT_CLEAR,
+        )
+
+        def observation(rig):
+            return np.concatenate((privileged_info(rig), insertion.observation(rig.s0)))
+
+        return Task(rig, observation, insertion.goals(rig.fps), duration, fr3_drives(rig))
+
     rec = rig.run(duration, control, extra, print_every=15)
     paths = rec.save("rollout", force_keys=["env_axial_N", "gripL_N",
                                             "gripR_N", "pad_load_N"])

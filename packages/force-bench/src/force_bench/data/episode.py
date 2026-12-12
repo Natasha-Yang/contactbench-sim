@@ -78,6 +78,14 @@ def validate_episode(arrays: dict, metadata: dict) -> None:
         raise ValueError("terminal flags must be bool")
     if np.any(arrays["terminated"][:-1] | arrays["truncated"][:-1]):
         raise ValueError("episode contains transitions after a terminal flag")
+    rgb = metadata.get("rgb")
+    if rgb is not None:
+        video_path = Path(rgb["path"])
+        fps = rgb["fps"]
+        if video_path.is_absolute() or ".." in video_path.parts or rgb["frames"] != n + 1:
+            raise ValueError("RGB video must be inside the episode and have one frame per observation")
+        if not np.isfinite(fps) or fps <= 0 or not np.allclose(np.diff(arrays["timestamps"]), 1.0 / fps):
+            raise ValueError("RGB frame rate disagrees with observation timestamps")
     if "tactile" in arrays:
         tactile = arrays["tactile"]
         if tactile.ndim != 4 or tactile.shape[:2] != (n + 1, 2):
@@ -206,6 +214,13 @@ def load_episode(path, *, verify_hash=True):
     with np.load(data_path, allow_pickle=False) as archive:
         arrays = {key: archive[key] for key in archive.files}
     validate_episode(arrays, metadata)
+    rgb = metadata.get("rgb")
+    if rgb is not None:
+        video = path / rgb["path"]
+        if not video.is_file():
+            raise ValueError(f"episode RGB video is missing: {video}")
+        if verify_hash and rgb.get("sha256") and hashlib.sha256(video.read_bytes()).hexdigest() != rgb["sha256"]:
+            raise ValueError(f"episode RGB checksum mismatch: {video}")
     return Episode(path, metadata, arrays)
 
 

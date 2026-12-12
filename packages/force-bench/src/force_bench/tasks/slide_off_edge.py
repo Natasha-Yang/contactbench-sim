@@ -115,6 +115,7 @@ import newton
 from force_bench.robot.franka import down_grasp_quat
 from force_bench.tasks.nut_bolt_arm import PairProbe
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
+from force_bench.sac_experts.task import Goal, Task, fr3_drives, state_vector
 from force_bench.rig import Rig, set_finger_effort_limit
 
 
@@ -486,7 +487,12 @@ def _z_extent(tm, T):
     return float(v[:, 2].max() - v[:, 2].min())
 
 
-def main() -> None:
+def privileged_info(rig):
+    """Read Franka joints and the sliding part's pose and twist from the current simulator state."""
+    return state_vector(rig, ("part",), robot=True)
+
+
+def main(*, for_sac=False):
     rig = Rig(f"slide_off_edge_{PART}")
     if PART == "key":
         # SMALLER TIMESTEP FOR THE KEY, and only the key.  The curved 12 g
@@ -682,7 +688,7 @@ def main() -> None:
     cam_t = np.array([0.0, EDGE_Y + 0.015, TABLE_TOP - 0.020])
     rig.finalize(probes=["part", "fr3/fr3_leftfinger", "fr3/fr3_rightfinger"],
                  cam_pos=cam_t + np.array([0.33, -0.30, 0.16]),
-                 cam_target=cam_t)
+                 cam_target=cam_t, record=not for_sac)
     # COLOUR THE EDGE.  The camera looks along the table, and at one grey
     # the step at the edge is invisible -- the reviewer could not see the
     # edge at all, and the edge IS the task.
@@ -979,6 +985,22 @@ def main() -> None:
                 "press_mm": round(st["press"] * 1000, 3),
                 "padL_N": round(rig.probes["padL"].history[-1]["force"], 3),
                 "padR_N": round(rig.probes["padR"].history[-1]["force"], 3)}
+
+
+    if for_sac:
+        start_z = float(rig.s0.body_q.numpy()[pi, 2])
+        needed = min(depth * 0.35, oh_stop * 0.9)
+
+        def slide(state):
+            _, y, z = state.body_q.numpy()[pi, :3]
+            overhang = EDGE_Y - (y - depth / 2)
+            return min(overhang / needed, 2.0 + (z - start_z) / 0.005)
+
+        def lift(state):
+            return (float(state.body_q.numpy()[pi, 2]) - start_z) / 0.030
+
+        goals = (Goal(slide), Goal(lift, rig.fps // 4))
+        return Task(rig, privileged_info, goals, t_end, fr3_drives(rig))
 
     rec = rig.run(t_end, control, extra)
     paths = rec.save("rollout", force_keys=["part_N", "padL_N", "padR_N",

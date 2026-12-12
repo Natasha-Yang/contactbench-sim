@@ -100,6 +100,7 @@ from force_bench.tasks.nut_bolt import (
     SDF_MARGIN,
     GAP,
 )
+from force_bench.sac_experts.task import Task, fr3_drives, state_vector, travel_goals
 from force_bench.rig import make_solver, Rig
 
 # ── start pose (derived from the ground-truth mate by the helix relation) ─
@@ -408,8 +409,9 @@ class RegraspDriver:
                  f_grip_max_seat=None, relax_open_max=0.0035,
                  relax_close_max=0.0, relax_rate=0.00006,
                  finger_loosen=None, f_grip_max_loosen=None,
-                 f_grip_ok_loosen=None):
+                 f_grip_ok_loosen=None, grasp_orientation=down_grasp_quat):
         self.rig = rig
+        self.grasp_orientation = grasp_orientation
         self.plan = plan
         self.tcp0 = np.asarray(tcp0, dtype=float)
         self.pi, self.wi = part_index, wrist_index
@@ -752,7 +754,7 @@ class RegraspDriver:
         rig.drive_arm(np.array(
             [self.tcp0[0] + ctl["xy"][0] + ctl["aside"][0],
              self.tcp0[1] + ctl["xy"][1] + ctl["aside"][1], ctl["z"]]),
-            down_grasp_quat(ctl["yaw"] + p["yaw_bias"]),
+            self.grasp_orientation(ctl["yaw"] + p["yaw_bias"]),
             fingers=float(np.clip(ctl["fingers"] + self._relax, 0.0, 0.04)))
         ctl["_ny"], ctl["_wy"], ctl["_dz"] = ny, wy, dz
 
@@ -976,7 +978,12 @@ def regrasp_qa(qa, rig, drv, plan, mesh_lead_mm, note, ramp_note,
                 descent_mm=descent_total, final_dz_mm=float(arr[-1, 2]))
 
 
-def main():
+def privileged_info(rig):
+    """Read Franka joints and the nut pose and twist from the current simulator state."""
+    return state_vector(rig, ("nut",), robot=True)
+
+
+def main(*, for_sac=False):
     n_tight, n_loose = N_TIGHT, N_LOOSE
     if os.environ.get("TB_STROKES"):
         n_tight, n_loose = map(int, os.environ["TB_STROKES"].split(","))
@@ -1059,7 +1066,7 @@ def main():
     # probes (total_force would mix finger grip into the fastening signal)
     rig.finalize(probes=["nut"],
                  cam_pos=cam_c + np.array([0.07, -0.10, 0.055]),
-                 cam_target=cam_c)
+                 cam_target=cam_c, record=not for_sac)
     rig.probes = {
         "seat": PairProbe(rig.model, "nut", counterpart_shapes=["bolt"]),
         "finL": ForceProbe(rig.model, sensing_body="fr3/fr3_leftfinger",
@@ -1078,6 +1085,17 @@ def main():
     plan, T_TOTAL = build_plan([(-1.0, n_tight, True), (+1.0, n_loose, False)])
     print("plan:", [(s["kind"], round(s["t0"], 2)) for s in plan],
           "total", round(T_TOTAL, 2))
+
+
+    if for_sac:
+        def nut_height(state):
+            return float(state.body_q.numpy()[ni, 2])
+
+        start_z = float(nut_pos[2])
+        seated = start_z - LATCH_MM / 1000.0
+        goals = travel_goals(nut_height, start_z, seated, return_to=seated + 1.2 * LEAD,
+                             hold_frames=rig.fps // 4)
+        return Task(rig, privileged_info, goals, T_TOTAL, fr3_drives(rig))
 
     drv = RegraspDriver(rig, plan, tcp0, ni, wi, part_z0=float(nut_pos[2]),
                         yaw_init=YAW0, finger_grip=FINGER_GRIP,

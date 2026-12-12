@@ -38,6 +38,7 @@ _PHYSICAL_ENVIRONMENT_KEYS = {
     "GS_BROAD", "GS_GEL_MESH", "GS_CASE_TIP_EXTEND", "GS_COLLIDE_EVERY",
     "GS_FINGER_EFFORT", "GS_FINGER_KE", "GS_GRAPH", "GS_MOUNT", "GS_PAD_LONG_AXIS",
     "GS_GEL_MU", "GS_GEL_STIFFEN", "GS_FORCE_HI", "GS_FORCE_LO", "GS_OBJ",
+    "WH_IMPRATIO", "WH_NUT_X", "WH_NUT_Y", "WH_TAU_TIGHT",
 }
 
 
@@ -228,25 +229,27 @@ class RigCollector:
             extra[output] = np.zeros(ROBOT_DOF, dtype=np.float32) if values is None else _numpy(values)[:ROBOT_DOF].copy()
         self.pending = robot_action(self.rig), extra
 
-    def after_step(self, timestamp, extra=None):
+    def after_step(self, timestamp, extra=None, *, reward=0.0, terminated=False, truncated=False):
         """``extra``: further per-step arrays measured after the step (for example contact forces)."""
         if self.pending is None:
             raise RuntimeError("post-step observation has no recorded control")
         tactile, valid = read_tactile(self.rig, self.tactile_size) if self.has_tactile else (None, None)
         action, extra_cmd = self.pending
         extra = {**extra_cmd, **{k: np.asarray(v, dtype=np.float32) for k, v in (extra or {}).items()}}
-        self.writer.append(action, self.observation.sample(), timestamp=timestamp, tactile=tactile,
+        self.writer.append(action, self.observation.sample(), timestamp=timestamp, reward=reward,
+                           terminated=terminated, truncated=truncated, tactile=tactile,
                            tactile_valid=valid, extra=extra)
         self.pending = None
 
-    def finish(self, *, outcome=None, discard_pending=False):
+    def finish(self, *, outcome=None, discard_pending=False, truncated=True):
         if self.pending is not None:
             if not discard_pending:
                 raise RuntimeError("cannot finish before the pending control is stepped")
             self.writer.metadata["discarded_incomplete_transition"] = True
             self.pending = None
-        path = self.writer.finish(truncated=True, outcome=outcome)
-        print(f"[collection] wrote {path} ({len(self.writer.actions)} transitions; QA pending)")
+        path = self.writer.finish(truncated=truncated, outcome=outcome)
+        verdict = "QA pending" if outcome is None else outcome.get("status", "unvalidated")
+        print(f"[collection] wrote {path} ({len(self.writer.actions)} transitions; {verdict})")
         return path
 
 

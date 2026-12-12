@@ -127,6 +127,7 @@ from force_bench.tasks.nut_bolt import (
     GAP,
 )
 from force_bench.tasks.nut_bolt_arm import PairProbe, YawTrack
+from force_bench.sac_experts.task import Task, fr3_drives, state_vector, travel_goals
 from force_bench.rig import Rig, set_finger_effort_limit
 
 
@@ -348,7 +349,12 @@ def hex_flat_phase(tm: trimesh.Trimesh) -> float:
     return float(th[int(np.argmin(w))])
 
 
-def main() -> None:
+def privileged_info(rig):
+    """Read Franka joints and the nut and wrench poses and twists from the current simulator state."""
+    return state_vector(rig, ("nut", "wrench"), robot=True)
+
+
+def main(*, for_sac=False):
     rig = Rig("wrench_nut_arm")
     rig.add_robot(wp.transform(wp.vec3(0.0, 0.325, 0.0), wp.quat_identity()))
     for d in (7, 8):
@@ -501,7 +507,7 @@ def main() -> None:
     rig.finalize(probes=["nut", "wrench",
                          "fr3/fr3_leftfinger", "fr3/fr3_rightfinger"],
                  cam_pos=cam_t + np.array([0.16, -0.20, 0.14]),
-                 cam_target=cam_t)
+                 cam_target=cam_t, record=not for_sac)
     rig.probes["padL"] = rig.probes.pop("fr3/fr3_leftfinger")
     rig.probes["padR"] = rig.probes.pop("fr3/fr3_rightfinger")
     # THE MEASUREMENT THIS TASK EXISTS FOR: what crosses the JAW.  A probe
@@ -721,6 +727,14 @@ def main() -> None:
             "padL_N": round(rig.probes["padL"].history[-1]["force"], 3),
             "padR_N": round(rig.probes["padR"].history[-1]["force"], 3),
         }
+
+
+    if for_sac:
+        def nut_height(state):
+            return float(state.body_q.numpy()[ni, 2])
+
+        goals = travel_goals(nut_height, Z_START, Z_START - 0.0015, hold_frames=rig.fps // 4)
+        return Task(rig, privileged_info, goals, t_end, fr3_drives(rig))
 
     rec = rig.run(t_end, control, extra)
     paths = rec.save("rollout", force_keys=["jaw_N", "thread_N", "padL_N",

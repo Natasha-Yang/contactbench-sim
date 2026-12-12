@@ -47,6 +47,8 @@ usd = ["usd-core>=24", "newton-usd-schemas==0.4.1"]
 # force-bench teleop-ui: the Newton GL window (pyglet + imgui, newton's own
 # viewer deps) and the browser page's WebSocket server
 teleop = ["pyglet>=2.1.6,<3", "imgui-bundle>=1.92", "websockets>=12"]
+sac = ["torch>=2.1"]
+wandb = ["wandb>=0.17"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]

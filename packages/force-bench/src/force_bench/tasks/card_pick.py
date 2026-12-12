@@ -358,6 +358,7 @@ from force_bench.robot.franka import down_grasp_quat
 # press sweeps the pad in over the pack tops, and a case standing proud of
 # the fingertip would shovel the deck.
 import force_bench.tactile.task as GS
+from force_bench.sac_experts.task import Goal, Task, fr3_drives, state_vector
 from force_bench.rig import make_solver, set_finger_effort_limit, JD, Rig
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 
@@ -832,7 +833,12 @@ def deck_pose(card_local: trimesh.Trimesh, holder_raw: trimesh.Trimesh,
     return th, R, oz, xs
 
 
-def main():
+def privileged_info(rig):
+    """Read Franka joints and the card deck's poses and twists from the current simulator state."""
+    return state_vector(rig, robot=True)
+
+
+def main(*, for_sac=False):
     rig = GS.make_rig("card_pick")
 
     base_xf = wp.transform(wp.vec3(-0.04, 0.51, 0.0), wp.quat_identity())
@@ -1231,7 +1237,7 @@ def main():
     rig.finalize(probes=["card_picked", "card_c",
                          "fr3/fr3_leftfinger", "fr3/fr3_rightfinger"],
                  cam_pos=cam_t + np.array([0.16, -0.28, 0.14]),
-                 cam_target=cam_t)
+                 cam_target=cam_t, record=not for_sac)
     rig.probes["grip_L"] = rig.probes.pop("fr3/fr3_leftfinger")
     rig.probes["grip_R"] = rig.probes.pop("fr3/fr3_rightfinger")
     px_probe = "grip_L" if left_is_px else "grip_R"   # the PRESSING pad
@@ -1661,6 +1667,22 @@ def main():
             "grip_min_N": round(min(gl, gr), 3),
             "phase": st["phase"],
         }
+
+
+    if for_sac:
+        start = rig.s0.body_q.numpy()[:, :3].copy()
+        other_ids = [rig.body_index(label) for label in others]
+
+        def progress(state):
+            poses = state.body_q.numpy()[:, :3]
+            delta = poses[pi] - start[pi]
+            lift = float(delta[2] / 0.05)
+            clearance = float(np.linalg.norm(delta[:2]) / 0.03)
+            displacement = np.linalg.norm(poses[other_ids] - start[other_ids], axis=1).max()
+            deck = 2.0 - displacement / 0.015
+            return min(0.65 * min(lift, 1.0) + 0.35 * min(clearance, 1.0), deck)
+
+        return Task(rig, privileged_info, (Goal(progress, rig.fps // 4),), t_end, fr3_drives(rig))
 
     rec = rig.run(t_end, control, extra)
     paths = rec.save("rollout", force_keys=["card_picked_N",
