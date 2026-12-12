@@ -60,3 +60,69 @@ force-bench train-sac plug_insert_arm --wandb --video-every 10
 and an MP4 when the evaluation completes the task. Use `0` for training metrics only.
 The default project is `force-bench-sac`. Set `--wandb-project` or
 `--wandb-entity` to use a different project or account.
+
+## Fast-contact settings: QA and force validation
+
+`Rig` narrows Newton's contact gap from 0.1 m to 10 mm and replays each frame as one CUDA graph, but only for the
+rig names in `FAST_CONTACT_RIGS` ([rig.py](src/force_bench/rig.py)). Every other rig keeps the old gap and steps
+eagerly. `TB_RIGID_GAP=<metres>` and `TB_CUDA_GRAPH=0|1` override both for any rig.
+
+Each listed rig was run with the old settings (the published outputs in `outputs/appendix_tasks`, or a fresh
+100 mm eager run) and with the new ones, on 2026-12-11. GPU runs are not bit-reproducible, so a force channel
+counts as *different* only when the old-versus-new RMS difference is more than 1.5 times the difference between
+two runs of the same settings.
+
+| Rig | QA with old → new settings | Forces, old vs new |
+|---|---|---|
+| hang_keychain | pass → pass | within run-to-run noise |
+| pick_up_object_on_platform | pass → pass | within noise |
+| retrieve_card_from_deck | pass → pass | within noise |
+| plug_in_charger | pass → pass | **`pad_narrow_N` differs** |
+| thread_nut_onto_screw_from_table | pass → pass | within noise (two old runs differ from each other more than old from new) |
+| tighten_nut_with_wrench_from_hook | pass → pass | within noise, widest spread (below); gap only, still eager |
+| nut_bolt_arm, slide_off_edge_card | pass → pass | within noise |
+| retrieve_card_from_deck with GelSight | **fail → fail** | **`card_picked_N` differs**; tactile channels within noise |
+| keychain_hang | **fail → fail** | within noise |
+| wrench_nut_arm | **fail → fail** | within noise |
+
+`card_pick` and `plug_insert_arm` are the scenes `retrieve_card_from_deck` and `plug_in_charger` derive from, so
+they ran as those two.
+
+### Failed QA
+
+None of these failures comes from the new settings: each fails the same way with the old gap, and the two scene
+failures also at the committed code before the change.
+
+- **keychain_hang** (0 of 5 runs). `task_success` fails on `hang_phase` and `final_hang`: the ring never goes onto
+  the peg and falls to the table. The other checks pass.
+- **wrench_nut_arm** (0 of 5). `load_path_is_the_tool` fails: the 95th-percentile jaw load is 0.11–0.25 N and the
+  check needs more than 0.5 N. `jaw_square_to_the_flats` is marginal and failed in most runs.
+- **retrieve_card_from_deck with GelSight.** `gel_pads_loaded` and `gel_probe_crosscheck` fail, and the appendix
+  check `single_card_on_table` fails. The same rig without GelSight passes.
+
+### Passed QA, forces differ
+
+- **plug_in_charger, `pad_narrow_N`.** Old versus new RMS is 0.22 N against 0.12 N between repeats (ratio 1.84).
+  The mean barely moves: 3.60 N old, 3.61 and 3.64 N new. The 95th percentile is 4.61 N old, 4.60 and 4.72 N new.
+- **tighten_nut_with_wrench_from_hook, seat and thread force.** The mean seat force is 1.75 and 1.71 N with the
+  old gap, and 1.76 and 1.91 N with 10 mm. That is inside the run-to-run spread, but the second new run is the
+  highest. The published run read 1.43 N; it differs from all four reruns because of code edits made after it was
+  published, not because of the gap.
+
+Every other channel of every rig above stays within the noise.
+
+### Batched worlds
+
+`train-sac --worlds N` was checked by replaying a recorded demonstration in one world and in four batched worlds.
+The seven SAC tasks are in three groups.
+
+- **Match the single world** (same ending frame, same outcome, finger forces within run-to-run noise):
+  plug_insert_arm, nut_bolt_arm, slide_off_edge, keychain_hang (it fails its goal in both) and card_pick.
+- **wrench_nut_arm.** The left-finger mean force falls into two groups from run to run even in one world (about
+  19.8 N and 21.4 N), and the four batched worlds fall into the same two groups. In the first replay one batched world ended two frames before the single-world
+  runs; a longer comparison is still running.
+- **tighten_nut_with_wrench_from_hook.** Not replayed yet. Batched worlds use a GPU version of its nut-seat
+  stiction law that matches the original to 5e-7 N·m in isolation. Treat the batched hook environment as
+  unvalidated until it has been replayed.
+
+GelSight scenes cannot be batched, and `collect-sac` and W&B videos run a single world.
