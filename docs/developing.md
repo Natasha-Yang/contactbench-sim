@@ -13,6 +13,7 @@ examples/kit_scene/              a minimal scene built from the kit library
 examples/custom_scene/           a kit mechanism from its USD stage, pushed by Newton's UR10
 packages/force-bench/            the simulation package (import name force_bench)
 packages/hydrogel/               the GelSight Mini sensor model (docs/tactile.md)
+packages/pi05-finetune/          fine-tuning pi0.5 on recorded demonstrations (its README.md)
 outputs/                         everything a run writes (created on demand, not tracked)
 ```
 
