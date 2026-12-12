@@ -107,24 +107,28 @@ FAST_RIGID_GAP = 0.01
 # back to the host on every iteration unless it runs inside a graph.
 # step_frame captures one graph per stepping configuration and replays it.
 #
-# BOTH ARE OPT-IN PER RIG NAME.  The rigs below were re-run with the 10 mm
-# gap and graphs against their 100 mm / eager outputs (2026-12-11): QA
-# verdicts, probe forces and GelSight fields all within run-to-run noise
-# (retrieve_card_from_deck bare and TB_GELSIGHT=1).  card_pick and
-# plug_insert_arm are the scenes retrieve_card_from_deck and plug_in_charger
-# derive from, under the names the SAC envs build them with; card_pick's
-# GelSight SAC path also replayed a demo graph vs eager within run-to-run
-# noise.  keychain_hang, nut_bolt_arm, slide_off_edge_card and wrench_nut_arm
-# ran their own scripted policies twice each way (forces within old-vs-old
-# noise; QA verdicts unchanged -- keychain_hang and wrench_nut_arm fail QA
-# under the old settings too).  tighten_nut_with_wrench_from_hook (also the
-# SAC hook env) gets only the gap: its solver wrapper runs Python between
-# substeps, so step_frame stays eager; seat/thread forces 1.76-1.91 N at
-# 10 and 30 mm vs 1.71-1.75 N at 0.1 m, QA passes in all runs.  Every other
-# rig keeps Newton's 0.1 m gap and
-# steps eagerly until it is validated the same way.
-# TB_RIGID_GAP=<metres> and TB_CUDA_GRAPH=0/1 override for any rig (A/B).
-FAST_CONTACT_RIGS = frozenset({
+# BOTH ARE ON FOR EVERY RIG (2026-12-12), BUT ONLY THE RIGS BELOW HAVE HAD
+# THEIR FORCES CHECKED.  The rigs in VALIDATED_FAST_CONTACT_RIGS were re-run
+# with the 10 mm gap and graphs against their 100 mm / eager outputs
+# (2026-12-11): QA verdicts, probe forces and GelSight fields all within
+# run-to-run noise (retrieve_card_from_deck bare and TB_GELSIGHT=1).
+# card_pick and plug_insert_arm are the scenes retrieve_card_from_deck and
+# plug_in_charger derive from, under the names the SAC envs build them with;
+# card_pick's GelSight SAC path also replayed a demo graph vs eager within
+# run-to-run noise.  keychain_hang, nut_bolt_arm, slide_off_edge_card and
+# wrench_nut_arm ran their own scripted policies twice each way (forces within
+# old-vs-old noise; QA verdicts unchanged -- keychain_hang and wrench_nut_arm
+# fail QA under the old settings too).  tighten_nut_with_wrench_from_hook
+# (also the SAC hook env) is validated for the gap only: its solver wrapper
+# runs Python between substeps, so step_frame stays eager; seat/thread forces
+# 1.76-1.91 N at 10 and 30 mm vs 1.71-1.75 N at 0.1 m, QA passes in all runs.
+# EVERY OTHER RIG'S FORCES ARE UNTESTED under the new settings.  `python -m
+# force_bench.validate_fast_contact` runs the old-vs-new comparison for them;
+# a rig that regresses goes in EXCLUDED_FROM_FAST_CONTACT until it is fixed.
+# The wider gap also reaches teleoperation, which builds on the same rigs.
+# Overrides: TB_FAST_CONTACT=0 restores the old gap and eager stepping,
+# TB_RIGID_GAP=<metres> and TB_CUDA_GRAPH=0/1 set one of the two (A/B).
+VALIDATED_FAST_CONTACT_RIGS = frozenset({
     "card_pick",
     "hang_keychain",
     "keychain_hang",
@@ -138,6 +142,7 @@ FAST_CONTACT_RIGS = frozenset({
     "tighten_nut_with_wrench_from_hook",
     "wrench_nut_arm",
 })
+EXCLUDED_FROM_FAST_CONTACT: frozenset = frozenset()
 # IMPRATIO IS THE GRASP KNOB NOBODY MENTIONS.  MuJoCo solves friction and
 # normal constraints in the same system, and `impratio` is the ratio of
 # frictional to normal constraint impedance -- at its default of 1.0 the
@@ -393,6 +398,9 @@ def set_finger_effort_limit(builder, limit_N: float = 20.0, dofs=(7, 8)):
         builder.joint_effort_limit[d] = limit_N
 
 
+_WARNED: set = set()
+
+
 # BATCHED WORLDS.  A scene builds its rig inside its own main(), so the world
 # count reaches Rig.__init__ through this context rather than an argument.
 _WORLDS = 1
@@ -422,7 +430,13 @@ class Rig:
         self.solver_options: dict = {}
         self.out_dir = OUTPUT_DIR / name
         self.builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
-        fast = name in FAST_CONTACT_RIGS
+        fast = os.environ.get("TB_FAST_CONTACT") != "0" and name not in EXCLUDED_FROM_FAST_CONTACT
+        # whether the old-vs-new force comparison has been done for this rig
+        self.fast_contact_validated = fast and name in VALIDATED_FAST_CONTACT_RIGS
+        if fast and not self.fast_contact_validated and name not in _WARNED:
+            _WARNED.add(name)
+            print(f"[rig] {name}: 10 mm contact gap and CUDA graphs are on; forces are untested against the "
+                  "old settings (TB_FAST_CONTACT=0 restores them)")
         gap = os.environ.get("TB_RIGID_GAP")
         if gap or fast:
             self.builder.rigid_gap = float(gap) if gap else FAST_RIGID_GAP
@@ -817,7 +831,7 @@ class Rig:
     def step_frame(self, *, collide_every=1):
         """Advance the current drive targets by one control frame.
 
-        Replays a CUDA graph of the frame when it can (see FAST_CONTACT_RIGS); the
+        Replays a CUDA graph of the frame when it can (see VALIDATED_FAST_CONTACT_RIGS); the
         first frame of every stepping configuration runs eagerly, the second
         captures.  A graph binds the arrays it was captured with, so the
         cache holds the solver, pipeline, contacts, control and both states

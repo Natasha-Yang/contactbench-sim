@@ -34,7 +34,7 @@ _PHYSICAL_ENVIRONMENT_KEYS = {
     "TB_ARM_EFFORT", "TB_STABILIZER", "TB_CARD_PRESS_N", "TB_STROKES",
     "TB_PIC_CADENCE", "TB_PIC_LANE", "TB_PIC_NCON", "TB_PIC_NOGROUND",
     "TB_PIC_RESTCLEAR", "TB_PIC_SETTLE_DUR", "TB_GRIP_EXT", "TB_ITERS",
-    "TB_PAD_KE", "TB_SD_GRIP", "TB_SD_NOGRIP", "TB_SLIDE_PART", "TB_CADENCE_T", "TB_GAP", "TB_RIGID_GAP",
+    "TB_PAD_KE", "TB_SD_GRIP", "TB_SD_NOGRIP", "TB_SLIDE_PART", "TB_CADENCE_T", "TB_GAP", "TB_RIGID_GAP", "TB_FAST_CONTACT", "TB_CUDA_GRAPH",
     "GS_BROAD", "GS_GEL_MESH", "GS_CASE_TIP_EXTEND", "GS_COLLIDE_EVERY",
     "GS_FINGER_EFFORT", "GS_FINGER_KE", "GS_GRAPH", "GS_MOUNT", "GS_PAD_LONG_AXIS",
     "GS_GEL_MU", "GS_GEL_STIFFEN", "GS_FORCE_HI", "GS_FORCE_LO", "GS_OBJ",
@@ -67,6 +67,18 @@ def physics_metadata(rig):
             "collide_every_n_substeps": int(getattr(rig, "_collide_every", 1)),
             "gel_config": asdict(gel_config) if is_dataclass(gel_config) else None,
             "environment": physics_environment()}
+
+
+def contact_settings(rig):
+    """The contact gap and graph stepping this rig used, and whether its forces were checked against the old ones.
+
+    Kept apart from ``physics`` so that checkpoints and reference episodes made before these settings existed
+    stay loadable.
+    """
+    gap = getattr(getattr(rig, "builder", None), "rigid_gap", None)
+    return {"rigid_gap_m": None if gap is None else float(gap),
+            "cuda_graph": bool(getattr(rig, "cuda_graph", False)),
+            "forces_validated_against_old_settings": getattr(rig, "fast_contact_validated", None)}
 
 
 def _numpy(value):
@@ -205,6 +217,7 @@ class RigCollector:
                     "reward_semantics": "unavailable; stored zeros are placeholders, not measured reward",
                     "terminal_semantics": "script horizon is truncated; offline QA does not create an MDP terminal",
                     "physics": physics_metadata(rig),
+                    "contact_settings": contact_settings(rig),
                     "provenance": provenance(),
                     "replay_compatible": False,
                     "replay_limitations": ["Generic scripted callbacks can modify auxiliary mechanisms; use a task-specific replay adapter.",
